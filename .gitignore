@@ -1,0 +1,48 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+
+# Virtual environments
+venv/
+venv_new/
+env/
+.venv/
+
+# Environment variables / secrets
+.env
+
+# Temporary files
+temp/
+*.tmp
+*.temp
+*.log
+
+# Outputs (generated during runs)
+OUTPUT_VIDEOS/
+EXTRACTED_CLIPS/
+TRANSCRIPTIONS/
+INPUT_VIDEOS/*.mp4
+INPUT_VIDEOS/*.mov
+INPUT_VIDEOS/*.mkv
+INPUT_VIDEOS/*.avi
+BACKGROUND_VIDEOS/*.mp4
+BACKGROUND_VIDEOS/*.mov
+BACKGROUND_VIDEOS/*.mkv
+BACKGROUND_VIDEOS/*.avi
+
+# Model downloads
+whisper-small.en/
+*.pt
+*.bin
+*.gguf
+
+# Archive / old code
+archive/
+*.bak
+
+# OS files
+Thumbs.db
+.DS_Store
