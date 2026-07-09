@@ -46,3 +46,9 @@ archive/
 # OS files
 Thumbs.db
 .DS_Store
+
+# Build artifacts
+build/
+dist/
+installer_output/
+*.spec

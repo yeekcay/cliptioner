@@ -141,7 +141,34 @@ HTML = """
             white-space: pre-wrap;
             overflow-y: auto;
             line-height: 1.45;
+            user-select: text;
+            -webkit-user-select: text;
+            cursor: text;
         }
+        .toast {
+            position: fixed;
+            bottom: 24px;
+            right: 24px;
+            background: var(--panel-2);
+            border: 1px solid var(--accent);
+            border-radius: 10px;
+            padding: 14px 20px;
+            color: var(--text);
+            font-size: 0.9rem;
+            box-shadow: 0 8px 24px rgba(0,0,0,0.4);
+            z-index: 9999;
+            opacity: 0;
+            transform: translateY(20px);
+            transition: opacity 0.3s, transform 0.3s;
+            max-width: 360px;
+        }
+        .toast.show {
+            opacity: 1;
+            transform: translateY(0);
+        }
+        .toast.success { border-color: #22c55e; }
+        .toast.error { border-color: var(--danger); }
+        .toast.info { border-color: var(--accent); }
         .log-bar {
             display: flex;
             justify-content: space-between;
@@ -157,6 +184,17 @@ HTML = """
             cursor: pointer;
         }
         .hidden { display: none; }
+        .browse-btn {
+            background: var(--panel-2);
+            border: 1px solid var(--border);
+            color: var(--text);
+            padding: 0.5rem 0.8rem;
+            border-radius: 6px;
+            cursor: pointer;
+            white-space: nowrap;
+            font-size: 0.85rem;
+        }
+        .browse-btn:hover { border-color: var(--accent); }
     </style>
 </head>
 <body>
@@ -174,10 +212,16 @@ HTML = """
         </select>
 
         <label for="input">Input video</label>
-        <input type="text" id="input" value="INPUT_VIDEOS/example.mp4">
+        <div style="display:flex; gap:0.5rem">
+            <input type="text" id="input" placeholder="Select a video file..." style="flex:1">
+            <button type="button" id="browse_input" class="browse-btn">Browse</button>
+        </div>
 
         <label for="output">Output folder</label>
-        <input type="text" id="output" value="OUTPUT_VIDEOS">
+        <div style="display:flex; gap:0.5rem">
+            <input type="text" id="output" placeholder="Select output folder..." style="flex:1">
+            <button type="button" id="browse_output" class="browse-btn">Browse</button>
+        </div>
 
         <label for="whisper_model">Whisper model</label>
         <select id="whisper_model">
@@ -203,8 +247,11 @@ HTML = """
                     <input type="number" id="max_words" value="3" min="1" max="20">
                 </div>
                 <div>
-                    <label for="background">Background</label>
-                    <input type="text" id="background" placeholder="optional">
+                    <label for="background">Background video</label>
+                    <div style="display:flex; gap:0.5rem">
+                        <input type="text" id="background" placeholder="optional" style="flex:1; min-width:0">
+                        <button type="button" id="browse_background" class="browse-btn">Browse</button>
+                    </div>
                 </div>
             </div>
 
@@ -295,7 +342,10 @@ HTML = """
     <div class="panel log-wrap">
         <div class="log-bar">
             <h2 style="margin:0">Log</h2>
-            <button id="clear">Clear</button>
+            <div style="display:flex; gap:0.5rem">
+                <button id="copy">Copy</button>
+                <button id="clear">Clear</button>
+            </div>
         </div>
         <div id="log"></div>
     </div>
@@ -307,9 +357,57 @@ HTML = """
     const extractOptions = document.getElementById('extractOptions');
     const runBtn = document.getElementById('run');
     const clearBtn = document.getElementById('clear');
+    const copyBtn = document.getElementById('copy');
     const logEl = document.getElementById('log');
     const statusEl = document.getElementById('status');
     let es = null;
+
+    function showToast(msg, type) {
+        var t = document.createElement('div');
+        t.className = 'toast ' + (type || 'info');
+        t.textContent = msg;
+        document.body.appendChild(t);
+        setTimeout(function() { t.classList.add('show'); }, 10);
+        setTimeout(function() {
+            t.classList.remove('show');
+            setTimeout(function() { t.remove(); }, 300);
+        }, 5000);
+    }
+
+    copyBtn.addEventListener('click', () => {
+        var text = logEl.textContent;
+        if (navigator.clipboard) {
+            navigator.clipboard.writeText(text).then(() => {
+                showToast('Log copied to clipboard', 'success');
+            });
+        } else {
+            var ta = document.createElement('textarea');
+            ta.value = text;
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand('copy');
+            ta.remove();
+            showToast('Log copied to clipboard', 'success');
+        }
+    });
+
+    document.getElementById('browse_input').addEventListener('click', () => {
+        fetch('/pick/file').then(r => r.json()).then(data => {
+            if (data.path) document.getElementById('input').value = data.path;
+        }).catch(() => showToast('Could not open file picker', 'error'));
+    });
+
+    document.getElementById('browse_output').addEventListener('click', () => {
+        fetch('/pick/folder').then(r => r.json()).then(data => {
+            if (data.path) document.getElementById('output').value = data.path;
+        }).catch(() => showToast('Could not open folder picker', 'error'));
+    });
+
+    document.getElementById('browse_background').addEventListener('click', () => {
+        fetch('/pick/file').then(r => r.json()).then(data => {
+            if (data.path) document.getElementById('background').value = data.path;
+        }).catch(() => showToast('Could not open file picker', 'error'));
+    });
 
     const llmBackend = document.getElementById('llm_backend');
     const ollamaOptions = document.getElementById('ollamaOptions');
@@ -427,11 +525,27 @@ HTML = """
                     statusEl.textContent = 'Finished';
                     es.close();
                     runBtn.disabled = false;
+                    if (e.data.includes('exit=0')) {
+                        showToast('Processing complete!', 'success');
+                    } else {
+                        showToast('Processing finished with errors', 'error');
+                    }
                 } else if (e.data.startsWith('ERROR')) {
                     appendLog(e.data);
                     statusEl.textContent = 'Error';
+                    showToast(e.data.replace('ERROR: ', ''), 'error');
                 } else {
                     appendLog(e.data);
+                    var lower = e.data.toLowerCase();
+                    if (lower.includes('extracting clips') || lower.includes('stage 1') || lower.includes('transcribing')) {
+                        showToast('Starting transcription...', 'info');
+                    } else if (lower.includes('analyzing transcript') || lower.includes('llm')) {
+                        showToast('Analyzing transcript with LLM...', 'info');
+                    } else if (lower.includes('captioning') || lower.includes('rendering') || lower.includes('burning')) {
+                        showToast('Adding captions to clips...', 'info');
+                    } else if (lower.includes('rendered') && lower.includes('cpu fallback')) {
+                        showToast('Rendered with CPU fallback', 'info');
+                    }
                 }
             };
             es.onerror = () => {
@@ -512,25 +626,85 @@ def _build_command(params: dict) -> list:
     return cmd
 
 
+def _run_in_process(params: dict, q: queue.Queue) -> None:
+    """Run cli logic in-process (for frozen/PyInstaller builds).
+
+    Captures stdout/stderr and logging output, forwarding lines to the queue.
+    """
+    import io
+    import logging as _logging
+    import contextlib
+
+    mode = params.get('mode', 'process')
+    q.put(f'Command: cli.py {mode} (in-process)')
+
+    argv = _build_argv(params)
+
+    class QueueHandler(_logging.Handler):
+        def emit(self, record):
+            q.put(self.format(record))
+
+    buf = io.StringIO()
+
+    handler = QueueHandler()
+    handler.setFormatter(_logging.Formatter('%(asctime)s - %(levelname)s - %(message)s'))
+    root_logger = _logging.getLogger()
+    root_logger.addHandler(handler)
+
+    try:
+        import cli as cli_module
+        old_argv = sys.argv
+        sys.argv = ['cli.py'] + argv
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            cli_module.app(standalone_mode=False)
+        sys.argv = old_argv
+        for line in buf.getvalue().splitlines():
+            if line.strip():
+                q.put(line.rstrip())
+        q.put('DONE exit=0')
+    except SystemExit as e:
+        for line in buf.getvalue().splitlines():
+            if line.strip():
+                q.put(line.rstrip())
+        q.put(f'DONE exit={e.code if isinstance(e.code, int) else 0}')
+    except Exception as exc:
+        for line in buf.getvalue().splitlines():
+            if line.strip():
+                q.put(line.rstrip())
+        q.put(f'ERROR: {exc}')
+        q.put('DONE exit=-1')
+    finally:
+        root_logger.removeHandler(handler)
+        sys.argv = old_argv
+
+
+def _build_argv(params: dict) -> list:
+    """Build argv list (without python executable) from UI payload."""
+    return _build_command(params)[2:]  # strip sys.executable and 'cli.py'
+
+
 def _run_job(params: dict, q: queue.Queue) -> None:
     """Run cli.py in a subprocess and stream lines to a queue."""
     try:
-        cmd = _build_command(params)
-        q.put('Command: ' + ' '.join(cmd))
-        cwd = os.path.dirname(os.path.abspath(__file__))
-        process = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-            cwd=cwd,
-        )
-        for line in process.stdout:
-            q.put(line.rstrip())
-        process.stdout.close()
-        returncode = process.wait()
-        q.put(f'DONE exit={returncode}')
+        if getattr(sys, 'frozen', False):
+            _run_in_process(params, q)
+        else:
+            cmd = _build_command(params)
+            q.put('Command: ' + ' '.join(cmd))
+            cwd = os.path.dirname(os.path.abspath(__file__))
+            process = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                cwd=cwd,
+            )
+            for line in process.stdout:
+                q.put(line.rstrip())
+            process.stdout.close()
+            returncode = process.wait()
+            q.put(f'DONE exit={returncode}')
     except Exception as exc:  # pragma: no cover
         q.put(f'ERROR: {exc}')
         q.put('DONE exit=-1')
@@ -539,6 +713,55 @@ def _run_job(params: dict, q: queue.Queue) -> None:
 @app.route('/')
 def index():
     return render_template_string(HTML)
+
+
+@app.route('/pick/file')
+def pick_file():
+    """Open a native file picker dialog and return the selected path."""
+    import threading
+    result = {'path': ''}
+    def _pick():
+        try:
+            import tkinter as tk
+            from tkinter import filedialog
+            root = tk.Tk()
+            root.withdraw()
+            root.attributes('-topmost', True)
+            path = filedialog.askopenfilename(
+                title='Select video file',
+                filetypes=[('Video files', '*.mp4 *.mov *.mkv *.avi *.webm'), ('All files', '*.*')]
+            )
+            root.destroy()
+            result['path'] = path or ''
+        except Exception:
+            result['path'] = ''
+    t = threading.Thread(target=_pick)
+    t.start()
+    t.join(timeout=60)
+    return jsonify({'path': result['path']})
+
+
+@app.route('/pick/folder')
+def pick_folder():
+    """Open a native folder picker dialog and return the selected path."""
+    import threading
+    result = {'path': ''}
+    def _pick():
+        try:
+            import tkinter as tk
+            from tkinter import filedialog
+            root = tk.Tk()
+            root.withdraw()
+            root.attributes('-topmost', True)
+            path = filedialog.askdirectory(title='Select output folder')
+            root.destroy()
+            result['path'] = path or ''
+        except Exception:
+            result['path'] = ''
+    t = threading.Thread(target=_pick)
+    t.start()
+    t.join(timeout=60)
+    return jsonify({'path': result['path']})
 
 
 @app.route('/ollama/models')
@@ -598,5 +821,17 @@ def events():
 
 
 if __name__ == '__main__':
-    print('Starting UI server on http://localhost:5000')
-    app.run(host='0.0.0.0', port=5000, debug=False, threaded=True)
+    import threading
+    import webview
+
+    def start_server():
+        app.run(host='127.0.0.1', port=5000, debug=False, threaded=True)
+
+    server_thread = threading.Thread(target=start_server, daemon=True)
+    server_thread.start()
+
+    import time
+    time.sleep(1)
+
+    webview.create_window('Cliptioner', 'http://127.0.0.1:5000', width=1200, height=800, min_size=(900, 600))
+    webview.start()

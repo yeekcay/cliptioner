@@ -31,6 +31,7 @@ rich>=13.0.0
 python-dotenv>=1.0.0
 tqdm>=4.66.0
 flask>=3.0.0
+pywebview>=5.0.0
 
 # Audio and numeric utilities
 numpy<2,>=1.26.0
