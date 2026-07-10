@@ -9,7 +9,7 @@ import logging
 import json
 import re
 from typing import List, Dict, Tuple
-from moviepy.editor import VideoFileClip, concatenate_videoclips
+from moviepy import VideoFileClip, concatenate_videoclips
 
 try:
     import ollama
@@ -20,12 +20,16 @@ except ImportError:
 
 
 def _get_ffmpeg_exe():
+    import shutil
+    ffmpeg = shutil.which('ffmpeg')
+    if ffmpeg:
+        return ffmpeg
     try:
         import imageio_ffmpeg
         return imageio_ffmpeg.get_ffmpeg_exe()
     except Exception:
-        import shutil
-        return shutil.which('ffmpeg') or 'ffmpeg'
+        pass
+    return 'ffmpeg'
 
 
 def _get_ffprobe_exe():
@@ -63,12 +67,28 @@ def _get_video_duration(video_path, transcription=None):
 def _extract_clip_ffmpeg(video_path, start, end, output_path, target_width=None, target_height=None):
     """Extract a clip using ffmpeg without loading the whole video into memory."""
     ffmpeg = _get_ffmpeg_exe()
-    cmd = [ffmpeg, '-y', '-ss', str(start), '-to', str(end), '-i', video_path]
+    # Use -ss after -i for accurate seeking (frame-accurate, not keyframe-only)
+    duration = end - start
+    cmd = [ffmpeg, '-y', '-i', video_path, '-ss', str(start), '-t', str(duration)]
+    
+    # Detect best available encoder
+    encoder = 'libx264'
+    try:
+        result = subprocess.run([ffmpeg, '-encoders'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+        if 'h264_nvenc' in result.stdout:
+            encoder = 'h264_nvenc'
+    except Exception:
+        pass
+    
     if target_width and target_height:
-        cmd.extend(['-vf', f'scale={target_width}:{target_height}', '-c:v', 'libx264', '-c:a', 'aac', '-preset', 'fast'])
+        cmd.extend(['-vf', f'scale={target_width}:{target_height}'])
+    
+    if encoder == 'h264_nvenc':
+        cmd.extend(['-c:v', 'h264_nvenc', '-preset', 'p4', '-tune', 'hq', '-rc', 'vbr', '-cq', '20', '-b:v', '0'])
     else:
-        cmd.extend(['-c:v', 'libx264', '-c:a', 'aac', '-preset', 'fast'])
-    cmd.append(output_path)
+        cmd.extend(['-c:v', 'libx264', '-preset', 'fast'])
+    
+    cmd.extend(['-c:a', 'aac', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', output_path])
     subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
     return output_path
 
@@ -416,7 +436,8 @@ NO explanations, NO markdown, JUST the JSON array."""
                      concatenate: bool = False,
                      sort_by_rating: bool = False,
                      separate_files: bool = False,
-                     skip_first_seconds: float = 30.0) -> List[str]:
+                     skip_first_seconds: float = 30.0,
+                     plan_only: bool = False) -> List:
         """
         Extract clips from video based on LLM analysis with chunking.
         
@@ -503,11 +524,8 @@ NO explanations, NO markdown, JUST the JSON array."""
             self.max_clips = original_max
             
             if chunk_clips:
-                # Add chunk offset to timestamps (LLM returns relative times)
-                for clip in chunk_clips:
-                    clip['start'] += chunk['start']
-                    clip['end'] += chunk['start']
-                
+                # LLM sees absolute timestamps in the transcript (segments are filtered
+                # by absolute time), so clip times are already absolute — no offset needed.
                 logging.info(f"Found {len(chunk_clips)} clips in chunk {chunk['index']+1}")
                 all_clips.extend(chunk_clips)
             else:
@@ -586,6 +604,11 @@ NO explanations, NO markdown, JUST the JSON array."""
         
         logging.info(f"Extracting top {len(clips_info)} clips...")
         
+        # If plan_only, return clip info without extracting files
+        if plan_only:
+            logging.info(f"Plan-only mode: returning {len(clips_info)} clip plans without extraction")
+            return clips_info
+        
         # Extract clips with ffmpeg (no whole-video load)
         output_paths = []
         
@@ -616,6 +639,15 @@ NO explanations, NO markdown, JUST the JSON array."""
             try:
                 output_filename = f'clip_{idx+1:02d}_{title}.mp4'
                 output_path = os.path.join(output_dir, output_filename)
+                
+                # Avoid overwriting existing files — append _2, _3, etc.
+                if os.path.exists(output_path):
+                    counter = 2
+                    while os.path.exists(os.path.join(output_dir, f'clip_{idx+1:02d}_{title}_{counter}.mp4')):
+                        counter += 1
+                    output_filename = f'clip_{idx+1:02d}_{title}_{counter}.mp4'
+                    output_path = os.path.join(output_dir, output_filename)
+                    logging.info(f'File exists, saving as: {output_filename}')
                 
                 _extract_clip_ffmpeg(
                     video_path,
@@ -661,7 +693,7 @@ NO explanations, NO markdown, JUST the JSON array."""
                     'note': 'This transcription is from the full video context, avoiding diarization warmup issues'
                 }
                 
-                transcription_filename = f'clip_{idx+1:02d}_{title}_transcription.json'
+                transcription_filename = output_filename.replace('.mp4', '_transcription.json')
                 transcription_path = os.path.join(output_dir, transcription_filename)
                 
                 with open(transcription_path, 'w', encoding='utf-8') as f:

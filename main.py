@@ -8,15 +8,16 @@ import logging
 import subprocess
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
-from moviepy.editor import (VideoFileClip, clips_array, concatenate_videoclips,
-                             ImageClip, CompositeVideoClip, VideoClip)
-from moviepy.video.fx.all import crop as moviepy_crop
+from moviepy import (VideoFileClip, clips_array, concatenate_videoclips,
+                       ImageClip, CompositeVideoClip, VideoClip, vfx)
 import whisperx
-from whisperx.diarize import DiarizationPipeline
+from whisperx.diarize import assign_word_speakers
+from pyannote.audio import Pipeline as PyannotePipeline
 
 from modules.captioner.caption_groups import get_caption_groups
 from modules.captioner.ffmpeg_renderer import render as render_ffmpeg
 
+import config
 from config import (
     BACKGROUND_VIDEOS_DIR,
     FONT_BORDER_WEIGHT,
@@ -24,7 +25,6 @@ from config import (
     FONT_NAME,
     FONT_SIZE,
     TEXT_PADDING,
-    FULL_RESOLUTION,
     INPUT_VIDEOS_DIR,
     MAX_NUMBER_OF_PROCESSES,
     OUTPUT_VIDEOS_DIR,
@@ -52,7 +52,6 @@ from config import (
     WHISPERX_MODEL,
     COMPUTE_TYPE,
     BATCH_SIZE,
-    ENABLE_DIARIZATION,
     HUGGINGFACE_TOKEN,
     SHOW_SPEAKER_LABELS,
     MIN_SPEAKERS,
@@ -119,7 +118,7 @@ class VideoTools:
         max_ratio = max(width_change_ratio, height_change_ratio)
 
         # Resize the clip based on the maximum ratio
-        self.clip = self.clip.resize((
+        self.clip = self.clip.resized((
             original_width * max_ratio,
             original_height * max_ratio,
         ))
@@ -133,14 +132,14 @@ class VideoTools:
             height_change = new_height - height
             new_y1 = round(height_change / 2)  # Calculate the starting y-coordinate
             new_y2 = min(new_y1 + height, new_height)  # Calculate the ending y-coordinate
-            self.clip = moviepy_crop(self.clip, y1=new_y1, y2=new_y2)  # Crop the video
+            self.clip = self.clip.with_effects([vfx.Crop(y1=new_y1, y2=new_y2)])
         elif height_change_ratio > width_change_ratio:
             # Calculate the horizontal crop
             width_change = new_width - width
             new_x1 = round(width_change / 2)  # Calculate the starting x-coordinate
             new_x2 = min(new_x1 + width, new_width)  # Calculate the ending x-coordinate
-            self.clip = moviepy_crop(self.clip, x1=new_x1, x2=new_x2)  # Crop the video
-            self.clip = self.clip.resize((width, height))  # Resize to the final dimensions
+            self.clip = self.clip.with_effects([vfx.Crop(x1=new_x1, x2=new_x2)])
+            self.clip = self.clip.resized((width, height))
 
         return self.clip  # Return the cropped video clip
 
@@ -188,7 +187,7 @@ class BackgroudVideo:
         cropped_clip = VideoTools(trimmed_clip).crop(target_resolution[0], target_resolution[1])
 
         # Return the cropped clip without audio
-        return cropped_clip.set_audio(None)
+        return cropped_clip.without_audio()
     
     @staticmethod
     def select_clip() -> str:
@@ -216,7 +215,7 @@ class BackgroudVideo:
         
         # Randomly select a start time for the subclip
         clip_start_time = Tools.round_down(random.uniform(0, clip.duration - duration))
-        return clip.subclip(clip_start_time, clip_start_time + duration)
+        return clip.subclipped(clip_start_time, clip_start_time + duration)
 
     @staticmethod
     def get_target_resolution():
@@ -227,8 +226,8 @@ class BackgroudVideo:
         :return: A tuple containing the target width and height.
         """
         return (
-            FULL_RESOLUTION[0], 
-            round(FULL_RESOLUTION[1] * (1 - (PERCENT_MAIN_CLIP / 100)))
+            config.FULL_RESOLUTION[0], 
+            round(config.FULL_RESOLUTION[1] * (1 - (PERCENT_MAIN_CLIP / 100)))
         )
     
     @staticmethod
@@ -243,7 +242,7 @@ class BackgroudVideo:
         for clip_name in clips:
             # Load each clip and crop it to the full resolution
             clip = VideoFileClip(os.path.join(BACKGROUND_VIDEOS_DIR, clip_name))
-            clip = VideoTools(clip).crop(FULL_RESOLUTION[0], FULL_RESOLUTION[1])
+            clip = VideoTools(clip).crop(config.FULL_RESOLUTION[0], config.FULL_RESOLUTION[1])
 
             # Save the formatted clip back to the directory
             clip.write_videofile(os.path.join(BACKGROUND_VIDEOS_DIR, clip_name), codec="libx264", audio_codec="aac")
@@ -312,14 +311,14 @@ class VideoCreation:
             self.background_clip = BackgroudVideo.get_clip(self.clip.duration, self.background_path)  # Get background video clip
 
             _, background_height = self.background_clip.size  # Get the height of the background clip
-            target_dimensions = (FULL_RESOLUTION[0], FULL_RESOLUTION[1] - background_height)  # Calculate target dimensions
+            target_dimensions = (config.FULL_RESOLUTION[0], config.FULL_RESOLUTION[1] - background_height)  # Calculate target dimensions
             self.clip = VideoTools(self.clip).crop(target_dimensions[0], target_dimensions[1])  # Crop the main clip
 
             # Combine the main clip and background clip
             self.clip = clips_array([[self.clip], [self.background_clip]])
         else:
             # Caption-only mode: just crop the main video to full resolution
-            self.clip = VideoTools(self.clip).crop(FULL_RESOLUTION[0], FULL_RESOLUTION[1])
+            self.clip = VideoTools(self.clip).crop(config.FULL_RESOLUTION[0], config.FULL_RESOLUTION[1])
         
         return self.clip  # Return the final clip
 
@@ -392,7 +391,7 @@ class VideoCreation:
                 json.dump({
                     'transcription': transcription,
                     'model': getattr(self, 'whisper_model', WHISPERX_MODEL),
-                    'enable_diarization': ENABLE_DIARIZATION,
+                    'enable_diarization': config.ENABLE_DIARIZATION,
                     'count': len(transcription)
                 }, f, indent=2, ensure_ascii=False)
             logging.info(f"Saved transcription cache to: {cache_path}")
@@ -406,14 +405,15 @@ class VideoCreation:
             audio: moviepy AudioFileClip (legacy, slower because it writes a temp file)
             audio_path: path to audio/video file (preferred, avoids an extra write)
         """
-        os.makedirs("temp", exist_ok=True)
+        import tempfile
+        _temp_dir = tempfile.gettempdir()
         
         temp_file = None
         if audio_path:
             file_dir = audio_path
         else:
             # Create a unique file name for the audio file
-            temp_file = f"temp/{time.time() * 10**20:.0f}.mp3"
+            temp_file = os.path.join(_temp_dir, f"cliptioner_{time.time() * 10**20:.0f}.mp3")
             file_dir = temp_file
             audio.write_audiofile(file_dir, codec="mp3", verbose=False, logger=None)
             
@@ -432,7 +432,8 @@ class VideoCreation:
                 compute_type = "float32"
             
             whisper_model = getattr(self, 'whisper_model', WHISPERX_MODEL)
-            logging.info(f"Loading WhisperX model: {whisper_model}")
+            logging.info(f"=== STAGE 1/3: Loading WhisperX model ({whisper_model}) ===")
+            logging.info("If the model is not cached, it will be downloaded (one-time, ~3 GB)...")
             
             # STAGE 1: Transcription with faster-whisper
             model = whisperx.load_model(
@@ -441,24 +442,33 @@ class VideoCreation:
                 compute_type=compute_type,
                 language=LANGUAGE
             )
+            logging.info("WhisperX model loaded successfully.")
             
             # Load audio
             audio_data = whisperx.load_audio(file_dir)
             
-            logging.info("Stage 1: Transcribing audio...")
+            logging.info("Transcribing audio...")
             result = model.transcribe(audio_data, batch_size=BATCH_SIZE)
             
             # Clean up model from memory if needed
             del model
             import gc
             gc.collect()
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
             
             # STAGE 2: Alignment for precise word-level timestamps
-            logging.info("Stage 2: Aligning timestamps...")
+            logging.info("=== STAGE 2/3: Loading alignment model ===")
+            logging.info("If the model is not cached, it will be downloaded (one-time, ~100 MB)...")
             model_a, metadata = whisperx.load_align_model(
                 language_code=result["language"], 
                 device=device
             )
+            logging.info("Alignment model loaded successfully.")
             
             result = whisperx.align(
                 result["segments"], 
@@ -472,31 +482,105 @@ class VideoCreation:
             # Clean up alignment model
             del model_a
             gc.collect()
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
             
             # STAGE 3: Speaker Diarization (optional)
             speaker_segments = None
             diarization_success = False  # Track if diarization completed successfully
             
-            if ENABLE_DIARIZATION and HUGGINGFACE_TOKEN:
+            if config.ENABLE_DIARIZATION and HUGGINGFACE_TOKEN:
                 try:
-                    logging.info("Stage 3: Identifying speakers...")
-                    diarize_model = DiarizationPipeline(
-                        use_auth_token=HUGGINGFACE_TOKEN, 
-                        device=device
-                    )
+                    logging.info("=== STAGE 3/3: Loading speaker diarization model ===")
+                    logging.info("Using pyannote/speaker-diarization-community-1 (improved accuracy + exclusive diarization)...")
+                    logging.info("If the model is not cached, it will be downloaded (one-time)...")
+
+                    # Clear CUDA cache and determine device
+                    diarize_device = "cpu"
+                    try:
+                        import torch
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+                            torch.cuda.synchronize()
+                            diarize_device = "cuda"
+                            logging.info("Loading pyannote pipeline on GPU...")
+                        else:
+                            logging.info("Loading pyannote pipeline on CPU (no CUDA available)...")
+                    except Exception:
+                        logging.info("Loading pyannote pipeline on CPU (torch import failed)...")
+
+                    try:
+                        pipeline = PyannotePipeline.from_pretrained(
+                            "pyannote/speaker-diarization-community-1",
+                            token=HUGGINGFACE_TOKEN,
+                        )
+                        if pipeline is None:
+                            raise RuntimeError(
+                                "Pipeline.from_pretrained returned None. The model is gated — "
+                                "accept conditions at https://hf.co/pyannote/speaker-diarization-community-1 "
+                                "and ensure your HUGGINGFACE_TOKEN is valid."
+                            )
+                        if diarize_device == "cuda":
+                            pipeline.to(torch.device("cuda"))
+                    except Exception as gpu_err:
+                        if diarize_device == "cuda":
+                            logging.warning(f"GPU diarization failed ({gpu_err}), falling back to CPU...")
+                            torch.cuda.empty_cache()
+                            pipeline = PyannotePipeline.from_pretrained(
+                                "pyannote/speaker-diarization-community-1",
+                                token=HUGGINGFACE_TOKEN,
+                            )
+                            if pipeline is None:
+                                raise RuntimeError(
+                                    "Pipeline.from_pretrained returned None. The model is gated — "
+                                    "accept conditions at https://hf.co/pyannote/speaker-diarization-community-1 "
+                                    "and ensure your HUGGINGFACE_TOKEN is valid."
+                                )
+                        else:
+                            raise
+
+                    logging.info("Diarization model loaded successfully.")
                     
-                    # Run diarization
+                    # Run diarization with optional speaker count hints
                     diarize_kwargs = {}
                     if MIN_SPEAKERS is not None:
                         diarize_kwargs['min_speakers'] = MIN_SPEAKERS
                     if MAX_SPEAKERS is not None:
                         diarize_kwargs['max_speakers'] = MAX_SPEAKERS
                     
-                    diarize_segments = diarize_model(audio_data, **diarize_kwargs)
+                    # Pass audio as waveform dict (already loaded by WhisperX)
+                    audio_input = {
+                        'waveform': torch.from_numpy(audio_data[None, :]),
+                        'sample_rate': 16000
+                    }
                     
-                    # Assign speakers to words
-                    result = whisperx.assign_word_speakers(diarize_segments, result)
-                    speaker_segments = diarize_segments
+                    diarization_output = pipeline(audio_input, **diarize_kwargs)
+                    
+                    # Use exclusive speaker diarization for better alignment with transcription timestamps
+                    try:
+                        exclusive_diarization = diarization_output.exclusive_speaker_diarization
+                        logging.info("Using exclusive speaker diarization (better word alignment).")
+                        diarization_to_use = exclusive_diarization
+                    except AttributeError:
+                        logging.info("Exclusive diarization not available, using standard diarization.")
+                        diarization_to_use = diarization_output
+                    
+                    # Convert pyannote Annotation to DataFrame format expected by assign_word_speakers
+                    import pandas as pd
+                    diarize_df = pd.DataFrame(
+                        diarization_to_use.itertracks(yield_label=True),
+                        columns=['segment', 'label', 'speaker']
+                    )
+                    diarize_df['start'] = diarize_df['segment'].apply(lambda x: x.start)
+                    diarize_df['end'] = diarize_df['segment'].apply(lambda x: x.end)
+                    
+                    # Assign speakers to words using WhisperX's assign_word_speakers
+                    result = assign_word_speakers(diarize_df, result)
+                    speaker_segments = diarize_df
                     
                     # Count unique speakers from the result (after assignment)
                     unique_speakers = set()
@@ -507,13 +591,13 @@ class VideoCreation:
                     
                     if unique_speakers:
                         logging.info(f"Detected {len(unique_speakers)} speaker(s): {', '.join(sorted(unique_speakers))}")
-                        diarization_success = True  # Mark as successful
+                        diarization_success = True
                     else:
                         logging.warning("Speaker diarization completed but no speakers were assigned to words")
                     
-                    del diarize_model
+                    del pipeline
                     gc.collect()
-                    
+
                 except Exception as e:
                     logging.error(f"Speaker diarization failed: {type(e).__name__}: {e}")
                     logging.info("Continuing without speaker detection...")
@@ -553,7 +637,7 @@ class VideoCreation:
             logging.info(f"Transcription complete: {len(timestamps)} words")
             
             # Speaker consistency correction: Fix early speaker detection errors
-            if ENABLE_DIARIZATION and len(timestamps) > 0:
+            if config.ENABLE_DIARIZATION and len(timestamps) > 0:
                 # Count speaker occurrences across entire video
                 speaker_counts = {}
                 for ts in timestamps:
@@ -668,7 +752,7 @@ class VideoCreation:
                 if caption_start > current_time_rounded:
                     gap_duration = caption_start - current_time_rounded
                     if gap_duration > 0.01:  # Only add if gap is meaningful
-                        clips.append(clip.subclip(current_time_rounded, caption_start))
+                        clips.append(clip.subclipped(current_time_rounded, caption_start))
                 
                 # Hybrid speaker assignment: use first speaker, but check for dominance
                 caption_speaker = group_speaker  # Default: first speaker
@@ -703,7 +787,7 @@ class VideoCreation:
                 # Add the captioned clip
                 clips.append(
                     self.add_text_to_video(
-                        clip.subclip(caption_start, caption_end),
+                        clip.subclipped(caption_start, caption_end),
                         caption_text,
                         caption_speaker  # Use group speaker
                     )
@@ -721,7 +805,7 @@ class VideoCreation:
         if current_time < clip.duration:
             remaining_duration = clip.duration - current_time
             if remaining_duration > 0.01:
-                clips.append(clip.subclip(current_time, clip.duration))
+                clips.append(clip.subclipped(current_time, clip.duration))
 
         clip = concatenate_videoclips(clips)  # Concatenate all clips with captions
 
@@ -741,39 +825,39 @@ class VideoCreation:
 
         # Calculate vertical position for text based on caption_position
         if self.caption_position == 'top':
-            y_offset = round(FULL_RESOLUTION[1] * (CAPTION_POSITION_TOP / 100))
+            y_offset = round(config.FULL_RESOLUTION[1] * (CAPTION_POSITION_TOP / 100))
         elif self.caption_position == 'center':
-            y_offset = round(FULL_RESOLUTION[1] * (CAPTION_POSITION_CENTER / 100))
+            y_offset = round(config.FULL_RESOLUTION[1] * (CAPTION_POSITION_CENTER / 100))
         elif self.caption_position == 'bottom':
-            y_offset = round(FULL_RESOLUTION[1] * (CAPTION_POSITION_BOTTOM / 100))
+            y_offset = round(config.FULL_RESOLUTION[1] * (CAPTION_POSITION_BOTTOM / 100))
         elif self.caption_position is not None:
             # Try to parse as a numeric percentage (0-100)
             try:
                 position_percent = float(self.caption_position)
                 if 0 <= position_percent <= 100:
-                    y_offset = round(FULL_RESOLUTION[1] * (position_percent / 100))
+                    y_offset = round(config.FULL_RESOLUTION[1] * (position_percent / 100))
                 else:
                     logging.warning(f"Caption position {position_percent}% out of range (0-100), using default")
                     # Use smart default
                     if self.background_path or USE_BACKGROUND_VIDEO:
-                        y_offset = round(FULL_RESOLUTION[1] * (CAPTION_POSITION_TOP / 100))
+                        y_offset = round(config.FULL_RESOLUTION[1] * (CAPTION_POSITION_TOP / 100))
                     else:
-                        y_offset = round(FULL_RESOLUTION[1] * (CAPTION_POSITION_BOTTOM / 100))
+                        y_offset = round(config.FULL_RESOLUTION[1] * (CAPTION_POSITION_BOTTOM / 100))
             except ValueError:
                 logging.warning(f"Invalid caption position '{self.caption_position}', using default")
                 # Use smart default
                 if self.background_path or USE_BACKGROUND_VIDEO:
-                    y_offset = round(FULL_RESOLUTION[1] * (CAPTION_POSITION_TOP / 100))
+                    y_offset = round(config.FULL_RESOLUTION[1] * (CAPTION_POSITION_TOP / 100))
                 else:
-                    y_offset = round(FULL_RESOLUTION[1] * (CAPTION_POSITION_BOTTOM / 100))
+                    y_offset = round(config.FULL_RESOLUTION[1] * (CAPTION_POSITION_BOTTOM / 100))
         else:
             # Smart default: bottom for caption-only, top for combined mode
             if self.background_path or USE_BACKGROUND_VIDEO:
-                y_offset = round(FULL_RESOLUTION[1] * (CAPTION_POSITION_TOP / 100))  # Top for combined mode
+                y_offset = round(config.FULL_RESOLUTION[1] * (CAPTION_POSITION_TOP / 100))  # Top for combined mode
             else:
-                y_offset = round(FULL_RESOLUTION[1] * (CAPTION_POSITION_BOTTOM / 100))  # Bottom for caption-only
+                y_offset = round(config.FULL_RESOLUTION[1] * (CAPTION_POSITION_BOTTOM / 100))  # Bottom for caption-only
         
-        clip = CompositeVideoClip([clip, image_clip.set_position((0, y_offset,))])  # Overlay text on the video
+        clip = CompositeVideoClip([clip, image_clip.with_position((0, y_offset,))])  # Overlay text on the video
 
         return clip  # Return the video clip with text
 
@@ -869,7 +953,7 @@ class VideoCreation:
 import time
 import shutil
 import multiprocessing
-from moviepy.editor import VideoFileClip
+from moviepy import VideoFileClip
 
 def start_process(file_name, processes_status_dict, video_queue: multiprocessing.Queue, background_path: str = None, caption_position: str = None, output_folder: str = None, single_color: bool = False, max_words: int = None, remove_punctuation: bool = None, whisper_model: str = None):
     """
@@ -932,7 +1016,7 @@ def start_process(file_name, processes_status_dict, video_queue: multiprocessing
         end_time = round(((output_video.duration * 100 // output_video.fps) * output_video.fps / 100), 2)
 
         # Create a subclip of the output video
-        output_video = output_video.subclip(t_end=end_time)
+        output_video = output_video.subclipped(t_end=end_time)
 
         # Determine codec and preset
         video_codec = VIDEO_CODEC_CPU
@@ -994,7 +1078,7 @@ def start_process(file_name, processes_status_dict, video_queue: multiprocessing
                 single_color=single_color,
                 max_words=max_words,
                 remove_punctuation=remove_punctuation,
-                resolution=FULL_RESOLUTION,
+                resolution=config.FULL_RESOLUTION,
             )
         except Exception as e:
             logging.error(f"ERROR Saving: {file_name}: {e}")
@@ -1010,11 +1094,9 @@ def start_process(file_name, processes_status_dict, video_queue: multiprocessing
 def delete_temp_folder():
     """
     Delete the temporary folder used for processing videos.
+    No-op now — temp files are created in the system temp directory and cleaned up individually.
     """
-    try:
-        shutil.rmtree('temp')  # Remove the 'temp' directory and all its contents
-    except (PermissionError, FileNotFoundError):
-        pass  # Ignore permission errors if the folder cannot be deleted or is not found
+    pass
 
 
 if __name__ == '__main__':

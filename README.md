@@ -12,13 +12,22 @@ AI-powered video captioning and clip extraction. Burn-in word-level captions wit
 
 ## Quick Start
 
-```bash
-# Create virtual environment
-python -m venv venv_new
-venv_new\Scripts\activate  # Windows
-source venv_new/bin/activate  # Linux/Mac
+Requires **Python 3.12** and an **NVIDIA GPU** with CUDA 12.6+.
 
-# Install dependencies
+```bash
+# Create virtual environment with Python 3.12
+py -3.12 -m venv venv_py312
+venv_py312\Scripts\activate  # Windows
+source venv_py312/bin/activate  # Linux/Mac
+
+# Install CUDA torch stack first (CUDA 12.6)
+pip install torch==2.8.0+cu126 torchvision==0.23.0+cu126 torchaudio==2.8.0+cu126 \
+    --index-url https://download.pytorch.org/whl/cu126
+
+# Install WhisperX from git (required for pyannote 4.x compatibility)
+pip install git+https://github.com/m-bain/whisperX.git@main
+
+# Install remaining dependencies
 pip install -r requirements.txt
 ```
 
@@ -28,10 +37,13 @@ HUGGINGFACE_TOKEN=your_token
 OPENROUTER_API_KEY=your_key  # only needed for OpenRouter
 ```
 
+**HuggingFace token**: Accept the gated model conditions at:
+- https://hf.co/pyannote/speaker-diarization-community-1
+
 ## Web UI
 
 ```bash
-venv_new\Scripts\python ui.py
+venv_py312\Scripts\python ui.py
 ```
 
 Open http://localhost:5000
@@ -40,13 +52,15 @@ Open http://localhost:5000
 
 ```bash
 # Add captions to a video
-python cli.py process --input INPUT_VIDEOS/example.mp4 --output OUTPUT_VIDEOS --max-words 3 --no-punctuation
+venv_py312\Scripts\python cli.py process --input INPUT_VIDEOS/example.mp4 --output OUTPUT_VIDEOS --max-words 3 --no-punctuation
 
 # Extract clips with a local Ollama model
-python cli.py extract --input INPUT_VIDEOS/example.mp4 --llm-model mistral --max-clips 5
+venv_py312\Scripts\python cli.py extract --input INPUT_VIDEOS/example.mp4 --llm-model llama3.1:8b --max-clips 5
 
-# Extract + caption in one pass
-python cli.py extract --input INPUT_VIDEOS/example.mp4 --llm-model llama3.1:8b --add-captions --max-clips 5
+# Extract + caption in one pass (single-pass mode)
+venv_py312\Scripts\python cli.py extract --input INPUT_VIDEOS/example.mp4 \
+    --llm-model llama3.1:8b --add-captions --single-pass --max-clips 5 \
+    --diarize --speaker-colors '{"SPEAKER_00":"#ff0000","SPEAKER_01":"#00ffff"}'
 ```
 
 ## Project Structure
@@ -83,13 +97,25 @@ Edit `config.py` to customize:
 - LLM defaults
 - Output paths
 
+## Tech Stack
+
+| Component | Version | Notes |
+|-----------|---------|-------|
+| Python | 3.12.x | Required by WhisperX ≥3.7.4 |
+| PyTorch | 2.8.0+cu126 | CUDA 12.6 GPU build |
+| WhisperX | 3.8.7rc1 | From git main branch |
+| pyannote.audio | 4.0.7 | Speaker diarization (community-1 model) |
+| Transformers | ≥4.48.0 | HuggingFace models |
+| moviepy | 2.x | Video processing |
+| ffmpeg | 8.0+ | System install recommended (via Chocolatey) |
+
 ## Requirements
 
-- Python 3.10+
-- ffmpeg (auto-managed via `imageio-ffmpeg`)
-- NVIDIA GPU recommended (for WhisperX + NVENC encoding)
+- Python 3.12+
+- NVIDIA GPU with CUDA 12.6+ (for WhisperX + NVENC encoding)
+- [ffmpeg](https://ffmpeg.org/) (system install recommended over bundled)
 - [Ollama](https://ollama.com) for local LLM clip extraction
-- [HuggingFace token](https://huggingface.co/settings/tokens) for WhisperX models
+- [HuggingFace token](https://huggingface.co/settings/tokens) — accept gated model conditions for [pyannote/speaker-diarization-community-1](https://hf.co/pyannote/speaker-diarization-community-1)
 
 ## License
 

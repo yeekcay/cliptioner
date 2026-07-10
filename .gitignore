@@ -8,6 +8,7 @@ __pycache__/
 # Virtual environments
 venv/
 venv_new/
+venv_py312/
 env/
 .venv/
 
@@ -52,3 +53,6 @@ build/
 dist/
 installer_output/
 *.spec
+
+# Assets (icons, images not needed for source)
+assets/

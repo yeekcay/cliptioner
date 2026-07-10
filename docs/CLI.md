@@ -33,13 +33,11 @@ python cli.py process --input video.mp4 \
 # Extract clips
 python cli.py extract --input long_video.mp4 --max-clips 10
 
-# Extract and caption in one pass
+# Extract and caption in one pass (single-pass mode)
 python cli.py extract --input long_video.mp4 \
-    --max-clips 5 \
-    --min-duration 30 \
-    --max-duration 90 \
-    --add-captions \
-    --max-words 3
+    --max-clips 5 --min-duration 15 --max-duration 60 \
+    --add-captions --single-pass --max-words 3 --no-punctuation \
+    --orientation vertical --diarize --speaker-colors '{"SPEAKER_00":"#ff0000","SPEAKER_01":"#00ffff"}'
 
 # Use OpenRouter instead of Ollama
 python cli.py extract --input long_video.mp4 \
@@ -85,15 +83,24 @@ python cli.py extract --input long_video.mp4 \
 | `--single-color` | Single caption color | False |
 | `--max-words` | Maximum words per caption | `config.MAX_WORDS_PER_CAPTION` |
 | `--no-punctuation` | Remove punctuation | False |
+| `--single-pass` | Extract + caption in one ffmpeg pass (faster) | False |
+| `--diarize` | Enable speaker diarization | False |
+| `--speaker-colors` | JSON mapping speaker IDs to hex colors | None |
+| `--orientation` | Output orientation: horizontal/vertical/square | horizontal |
+| `--skip-first-seconds` | Skip first N seconds of video | 0 |
+| `--sort-by-rating` | Sort clips by LLM rating | False |
+| `--separate-clips` | Save clips as separate files | False |
 
 ## Output
 
 - Captions are written to `OUTPUT_VIDEOS/`.
-- Extracted clips are written to `EXTRACTED_CLIPS/`.
+- Extracted clips are written to `EXTRACTED_CLIPS/` or the `--output` folder.
 - Transcriptions are cached in `TRANSCRIPTIONS/`.
 
 ## Notes
 
 - Resolution is controlled by `FULL_RESOLUTION` in `config.py`.
 - `process` uses FFmpeg directly for caption rendering unless a background video is requested.
-- `extract` uses FFmpeg to extract clips from the source video.
+- `extract` with `--single-pass` uses a single ffmpeg call per clip (seek + extract + burn subtitles + encode).
+- `--diarize` requires a HuggingFace token and accepted conditions for [pyannote/speaker-diarization-community-1](https://hf.co/pyannote/speaker-diarization-community-1).
+- NVENC GPU encoding is used automatically when CUDA is available.

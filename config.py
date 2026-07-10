@@ -33,11 +33,44 @@ CAPTION_POSITION_CENTER = 50   # Position when using --caption-position center
 CAPTION_POSITION_BOTTOM = 70   # Position when using --caption-position bottom
 
 ## Source folders
-INPUT_VIDEOS_DIR = 'INPUT_VIDEOS' # Directory of the input videos
-OUTPUT_VIDEOS_DIR = 'OUTPUT_VIDEOS' # Directory the editted videos will be saved
-BACKGROUND_VIDEOS_DIR = 'BACKGROUND_VIDEOS' # Directory of the background videos
-FONTS_DIR = 'FONTS' # Directory the fonts are stored in
-TRANSCRIPTIONS_DIR = 'TRANSCRIPTIONS' # Directory to cache WhisperX transcriptions
+import sys
+import os
+import logging
+
+if getattr(sys, 'frozen', False):
+    _APP_DATA = os.path.join(os.path.expanduser('~'), 'Cliptioner')
+    os.makedirs(_APP_DATA, exist_ok=True)
+    _MODEL_CACHE = os.path.join(_APP_DATA, 'models')
+    os.makedirs(_MODEL_CACHE, exist_ok=True)
+    os.environ['HF_HOME'] = _MODEL_CACHE
+    os.environ['TORCH_HOME'] = _MODEL_CACHE
+
+    # File logging for debugging crashes
+    _log_path = os.path.join(_APP_DATA, 'cliptioner.log')
+    _file_handler = logging.FileHandler(_log_path, encoding='utf-8')
+    _file_handler.setLevel(logging.DEBUG)
+    _file_handler.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(name)s - %(message)s'))
+    logging.getLogger().addHandler(_file_handler)
+    logging.info(f'=== Cliptioner started (frozen) — log file: {_log_path} ===')
+
+    # Catch unhandled exceptions and log them before exit
+    def _excepthook(exc_type, exc_value, exc_tb):
+        logging.error('UNHANDLED EXCEPTION', exc_info=(exc_type, exc_value, exc_tb))
+        import traceback
+        traceback.print_exception(exc_type, exc_value, exc_tb)
+    sys.excepthook = _excepthook
+
+    INPUT_VIDEOS_DIR = os.path.join(_APP_DATA, 'INPUT_VIDEOS')
+    OUTPUT_VIDEOS_DIR = os.path.join(_APP_DATA, 'OUTPUT_VIDEOS')
+    BACKGROUND_VIDEOS_DIR = os.path.join(_APP_DATA, 'BACKGROUND_VIDEOS')
+    FONTS_DIR = os.path.join(os.path.dirname(sys.executable), 'FONTS')
+    TRANSCRIPTIONS_DIR = os.path.join(_APP_DATA, 'TRANSCRIPTIONS')
+else:
+    INPUT_VIDEOS_DIR = 'INPUT_VIDEOS'
+    OUTPUT_VIDEOS_DIR = 'OUTPUT_VIDEOS'
+    BACKGROUND_VIDEOS_DIR = 'BACKGROUND_VIDEOS'
+    FONTS_DIR = 'FONTS'
+    TRANSCRIPTIONS_DIR = 'TRANSCRIPTIONS'
 
 ## WhisperX Settings
 USE_WHISPERX = True  # Set to False to use legacy whisper-timestamped (fallback)
@@ -45,11 +78,13 @@ WHISPERX_MODEL = 'large-v3'  # Options: 'tiny', 'base', 'small', 'medium', 'larg
 COMPUTE_TYPE = 'float16'  # Options: 'float32' (CPU), 'float16' (GPU), 'int8' (GPU, lower quality but faster)
 BATCH_SIZE = 16  # Reduce if running out of GPU memory (try 8, 4, or 2)
 
-import os
 from dotenv import load_dotenv
 
 # Load environment variables
-load_dotenv()
+if getattr(sys, 'frozen', False):
+    load_dotenv(os.path.join(os.path.expanduser('~'), 'Cliptioner', '.env'))
+else:
+    load_dotenv()
 
 ## Speaker Diarization Settings
 ENABLE_DIARIZATION = True  # Enable speaker detection (requires HuggingFace token)
@@ -73,7 +108,8 @@ SPEAKER_COLORS = {
 DEFAULT_SPEAKER_COLOR = '#FFFFFF'  # Fallback color for unknown speakers
 
 def get_speaker_color(speaker_id):
-    """Get color for a speaker ID, with fallback to default color."""
+    """Get color for a speaker ID, with fallback to default color.
+    Reads SPEAKER_COLORS at call-time so runtime overrides work."""
     if speaker_id is None:
         return DEFAULT_SPEAKER_COLOR
     return SPEAKER_COLORS.get(speaker_id, DEFAULT_SPEAKER_COLOR)
