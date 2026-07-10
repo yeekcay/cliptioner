@@ -46,7 +46,7 @@ OPENROUTER_API_KEY=your_key  # only needed for OpenRouter
 venv_py312\Scripts\python ui.py
 ```
 
-Open http://localhost:5000
+This launches a **desktop app window** (via pywebview) with the UI loaded from the embedded Flask server. The UI is also accessible in any browser at http://localhost:5000
 
 ## CLI
 
