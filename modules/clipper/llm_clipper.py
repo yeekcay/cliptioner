@@ -202,13 +202,14 @@ class LLMClipExtractor:
         secs = int(seconds % 60)
         return f"{mins:02d}:{secs:02d}"
     
-    def analyze_transcript(self, transcript: str, custom_prompt: str = None) -> List[Dict]:
+    def analyze_transcript(self, transcript: str, custom_prompt: str = None, avoid_clips: List[Dict] = None) -> List[Dict]:
         """
         Use LLM to analyze transcript and identify interesting clips.
         
         Args:
             transcript: Formatted transcript string
             custom_prompt: Optional custom instructions for the LLM
+            avoid_clips: Optional list of previously found clips to avoid (with start, end, title)
             
         Returns:
             List of clip dictionaries with start, end, and description
@@ -260,7 +261,16 @@ BAD EXAMPLE (Don't do this!):
         user_prompt = f"""Extract {self.max_clips} COMPLETE conversations from this transcript.
 
 {f"Focus on: {custom_prompt}" if custom_prompt else "Focus on: complete stories, funny moments, or engaging conversations"}
-
+"""
+        if avoid_clips:
+            avoid_lines = []
+            for ac in avoid_clips:
+                avoid_lines.append(f"- {self._format_time(ac['start'])}-{self._format_time(ac['end'])} ({ac.get('title', 'untitled')})")
+            user_prompt += f"""
+**IMPORTANT: The following clips have already been extracted from this video. DO NOT suggest the same or overlapping clips. Find DIFFERENT moments:**
+{chr(10).join(avoid_lines)}
+"""
+        user_prompt += f"""
 **REMEMBER:**
 - Include the FULL conversation from beginning to end
 - Don't cut mid-sentence
@@ -343,6 +353,11 @@ NO explanations, NO markdown, JUST the JSON array."""
     def _parse_llm_response(self, response: str) -> List[Dict]:
         """Parse LLM response and extract clip information"""
         try:
+            # Remove DeepSeek R1 thinking blocks if present
+            response = re.sub(r'<think>.*?</think>', '', response, flags=re.DOTALL)
+            # Remove JS-style comments (// and /* */) that some LLMs add inside JSON
+            response = re.sub(r'/\*.*?\*/', '', response, flags=re.DOTALL)  # /* block comments */
+            response = re.sub(r'(?<!:)//.*?(?=\n|$)', '', response)  # // line comments (not URLs after colons)
             # Remove markdown code blocks if present
             response = response.strip()
             if response.startswith('```'):
@@ -425,6 +440,160 @@ NO explanations, NO markdown, JUST the JSON array."""
         
         raise ValueError(f"Unsupported time type: {type(time_value)}")
     
+    def _snap_to_segment_boundary(self, clips: List[Dict], transcription: List[Dict],
+                                   max_duration: float, min_duration: float,
+                                   skip_first_seconds: float = 0) -> List[Dict]:
+        """Snap clip start/end times to nearest transcription segment boundaries.
+        
+        For each clip, adjusts start to the nearest segment start and end to the
+        nearest segment end, ensuring clips begin and end at natural breaks.
+        Respects max_duration and min_duration constraints.
+        """
+        if not transcription or not clips:
+            return clips
+        
+        # Collect all segment start and end times from transcription
+        seg_starts = []
+        seg_ends = []
+        for seg in transcription:
+            if 'timestamp' in seg:
+                s, e = seg['timestamp']
+                seg_starts.append(s)
+                seg_ends.append(e)
+            elif 'start' in seg:
+                s = seg.get('start', 0)
+                e = seg.get('end', s)
+                seg_starts.append(s)
+                seg_ends.append(e)
+        
+        seg_starts.sort()
+        seg_ends.sort()
+        
+        if not seg_starts or not seg_ends:
+            return clips
+        
+        import bisect
+        
+        snapped_clips = []
+        for clip in clips:
+            orig_start = clip['start']
+            orig_end = clip['end']
+            
+            # Snap start to nearest segment start (within 5s tolerance)
+            idx = bisect.bisect_left(seg_starts, orig_start)
+            candidates = []
+            if idx < len(seg_starts):
+                candidates.append(seg_starts[idx])
+            if idx > 0:
+                candidates.append(seg_starts[idx - 1])
+            
+            new_start = orig_start
+            best_dist = 5.0  # max snap distance for start
+            for c in candidates:
+                dist = abs(c - orig_start)
+                if dist < best_dist:
+                    # Don't snap before skip_first_seconds
+                    if c < skip_first_seconds:
+                        continue
+                    best_dist = dist
+                    new_start = c
+            
+            # Snap end to nearest segment end (within 5s tolerance)
+            idx = bisect.bisect_left(seg_ends, orig_end)
+            candidates = []
+            if idx < len(seg_ends):
+                candidates.append(seg_ends[idx])
+            if idx > 0:
+                candidates.append(seg_ends[idx - 1])
+            
+            new_end = orig_end
+            best_dist = 5.0  # max snap distance for end
+            for c in candidates:
+                dist = abs(c - orig_end)
+                if dist < best_dist:
+                    # Don't exceed max_duration from new_start
+                    if c - new_start > max_duration:
+                        continue
+                    # Don't go below min_duration
+                    if c - new_start < min_duration:
+                        continue
+                    best_dist = dist
+                    new_end = c
+            
+            # If we couldn't snap end without exceeding max_duration, try snapping backward
+            if new_end == orig_end and new_end - new_start > max_duration:
+                # Find the latest segment end that fits within max_duration
+                max_allowed_end = new_start + max_duration
+                idx = bisect.bisect_right(seg_ends, max_allowed_end)
+                if idx > 0:
+                    candidate = seg_ends[idx - 1]
+                    if candidate - new_start >= min_duration:
+                        new_end = candidate
+            
+            # Ensure we still respect max_duration as a hard cap
+            if new_end - new_start > max_duration:
+                new_end = new_start + max_duration
+            
+            # Ensure we respect min_duration
+            if new_end - new_start < min_duration:
+                # Revert to original if snapping made it too short
+                new_start = orig_start
+                new_end = orig_end
+                # Still apply hard max cap
+                if new_end - new_start > max_duration:
+                    new_end = new_start + max_duration
+            
+            if new_start != orig_start or new_end != orig_end:
+                logging.debug(f"Snapped clip '{clip.get('title', '')}': "
+                              f"{orig_start:.1f}-{orig_end:.1f} -> {new_start:.1f}-{new_end:.1f}")
+            
+            clip['start'] = new_start
+            clip['end'] = new_end
+            snapped_clips.append(clip)
+        
+        return snapped_clips
+    
+    def _get_clip_history_path(self, video_path: str, separate_files: bool = True) -> str:
+        """Get the clip history file path for a given video. Separate history for concatenated vs separate clips."""
+        try:
+            import config as _cfg
+            trans_dir = _cfg.TRANSCRIPTIONS_DIR
+        except ImportError:
+            trans_dir = 'TRANSCRIPTIONS'
+        os.makedirs(trans_dir, exist_ok=True)
+        video_basename = os.path.splitext(os.path.basename(video_path))[0]
+        suffix = '_clip_history' if separate_files else '_clip_history_concat'
+        return os.path.join(trans_dir, f"{video_basename}{suffix}.json")
+    
+    def _load_clip_history(self, video_path: str, separate_files: bool = True) -> List[Dict]:
+        """Load previously extracted clips for this video."""
+        history_path = self._get_clip_history_path(video_path, separate_files)
+        if not os.path.exists(history_path):
+            return []
+        try:
+            with open(history_path, 'r', encoding='utf-8') as f:
+                return json.load(f)
+        except Exception as e:
+            logging.warning(f"Failed to load clip history: {e}")
+            return []
+    
+    def _save_clip_history(self, video_path: str, clips: List[Dict], separate_files: bool = True):
+        """Append extracted clips to the history for this video."""
+        history = self._load_clip_history(video_path, separate_files)
+        for clip in clips:
+            history.append({
+                'start': clip.get('start', 0),
+                'end': clip.get('end', 0),
+                'title': clip.get('title', ''),
+            })
+        history_path = self._get_clip_history_path(video_path, separate_files)
+        try:
+            with open(history_path, 'w', encoding='utf-8') as f:
+                json.dump(history, f, indent=2, ensure_ascii=False)
+            logging.info(f"Saved {len(clips)} clips to history ({len(history)} total) at {history_path}")
+        except Exception as e:
+            logging.warning(f"Failed to save clip history: {e}")
+    
     def extract_clips(self,
                      video_path: str,
                      transcription: List[Dict],
@@ -437,7 +606,9 @@ NO explanations, NO markdown, JUST the JSON array."""
                      sort_by_rating: bool = False,
                      separate_files: bool = False,
                      skip_first_seconds: float = 30.0,
-                     plan_only: bool = False) -> List:
+                     plan_only: bool = False,
+                     avoid_previous_clips: bool = False,
+                     eliminate_previous_clips: bool = False) -> List:
         """
         Extract clips from video based on LLM analysis with chunking.
         
@@ -453,11 +624,21 @@ NO explanations, NO markdown, JUST the JSON array."""
             sort_by_rating: If True, sort clips by LLM rating (best first). If False, sort chronologically.
             separate_files: If True, save each clip as a separate file. If False, concatenate into one video.
             skip_first_seconds: Filter out clips starting before this many seconds (only for videos > 60s).
+            avoid_previous_clips: If True, load clip history and tell LLM to avoid previously found clips.
             
         Returns:
             List of output file paths
         """
         os.makedirs(output_dir, exist_ok=True)
+        
+        # Load clip history for this video if avoid_previous_clips or eliminate_previous_clips is enabled
+        previous_clips = []
+        if avoid_previous_clips or eliminate_previous_clips:
+            previous_clips = self._load_clip_history(video_path, separate_files)
+            if previous_clips:
+                logging.info(f"Loaded {len(previous_clips)} previously found clips to avoid")
+            else:
+                logging.info("No previous clip history found for this video")
         
         # Format full transcript
         formatted_transcript = self.format_transcript_for_llm(transcription)
@@ -514,11 +695,18 @@ NO explanations, NO markdown, JUST the JSON array."""
         for chunk in chunks:
             logging.info(f"Analyzing chunk {chunk['index']+1}/{len(chunks)} ({chunk['start']/60:.1f}-{chunk['end']/60:.1f} min)...")
             
+            # Filter previous clips to those overlapping this chunk
+            chunk_prev_clips = []
+            if previous_clips:
+                for pc in previous_clips:
+                    if pc['start'] < chunk['end'] and pc['end'] > chunk['start']:
+                        chunk_prev_clips.append(pc)
+            
             # Temporarily adjust max_clips for this chunk
             original_max = self.max_clips
             self.max_clips = clips_per_chunk
             
-            chunk_clips = self.analyze_transcript(chunk['transcript'], custom_prompt)
+            chunk_clips = self.analyze_transcript(chunk['transcript'], custom_prompt, chunk_prev_clips)
             
             # Restore original max_clips
             self.max_clips = original_max
@@ -536,6 +724,15 @@ NO explanations, NO markdown, JUST the JSON array."""
             return []
         
         logging.info(f"Total clips identified across all chunks: {len(all_clips)}")
+        
+        # Snap clip boundaries to nearest transcription segment ends
+        # so clips don't cut off mid-sentence
+        all_clips = self._snap_to_segment_boundary(
+            all_clips, transcription,
+            max_duration=self.max_clip_duration,
+            min_duration=self.min_clip_duration,
+            skip_first_seconds=skip_first_seconds
+        )
         
         # Filter out clips from the first N seconds (only for longer videos)
         video_duration = _get_video_duration(video_path, transcription)
@@ -564,12 +761,20 @@ NO explanations, NO markdown, JUST the JSON array."""
                 # Check if clips overlap (within 30 seconds of each other)
                 # This catches clips split across chunk boundaries
                 if clip['start'] <= last_clip['end'] + 30:
-                    # Merge: extend the last clip to include this one
-                    logging.info(f"Merging overlapping clips: {last_clip['start']:.1f}-{last_clip['end']:.1f} + {clip['start']:.1f}-{clip['end']:.1f}")
-                    last_clip['end'] = max(last_clip['end'], clip['end'])
-                    last_clip['description'] = last_clip.get('description', '') + ' ' + clip.get('description', '')
-                    # Keep the higher rating
-                    last_clip['rating'] = max(last_clip.get('rating', 5), clip.get('rating', 5))
+                    # Check if merging would exceed max duration
+                    merged_end = max(last_clip['end'], clip['end'])
+                    if merged_end - last_clip['start'] > self.max_clip_duration:
+                        # Merging would exceed max duration — keep as separate clips
+                        logging.info(f"Not merging clips (would exceed max duration {self.max_clip_duration}s): "
+                                     f"{last_clip['start']:.1f}-{last_clip['end']:.1f} + {clip['start']:.1f}-{clip['end']:.1f}")
+                        merged_clips.append(clip)
+                    else:
+                        # Merge: extend the last clip to include this one
+                        logging.info(f"Merging overlapping clips: {last_clip['start']:.1f}-{last_clip['end']:.1f} + {clip['start']:.1f}-{clip['end']:.1f}")
+                        last_clip['end'] = merged_end
+                        last_clip['description'] = last_clip.get('description', '') + ' ' + clip.get('description', '')
+                        # Keep the higher rating
+                        last_clip['rating'] = max(last_clip.get('rating', 5), clip.get('rating', 5))
                 else:
                     # No overlap, add as separate clip
                     merged_clips.append(clip)
@@ -578,6 +783,22 @@ NO explanations, NO markdown, JUST the JSON array."""
             logging.info(f"Merged {len(filtered_clips) - len(merged_clips)} overlapping clips")
         
         filtered_clips = merged_clips
+        
+        # Final safety net: hard-cap any clip still exceeding max_duration
+        # and re-snap end to nearest segment boundary
+        for clip in filtered_clips:
+            duration = clip['end'] - clip['start']
+            if duration > self.max_clip_duration:
+                logging.warning(f"Clip still too long after merge: {duration:.1f}s -> trimming to {self.max_clip_duration}s")
+                clip['end'] = clip['start'] + self.max_clip_duration
+        
+        # Re-snap after merge/trim to fix any new boundary issues
+        filtered_clips = self._snap_to_segment_boundary(
+            filtered_clips, transcription,
+            max_duration=self.max_clip_duration,
+            min_duration=self.min_clip_duration,
+            skip_first_seconds=skip_first_seconds
+        )
         
         # Sort clips by rating or chronologically based on flag
         if sort_by_rating:
@@ -595,6 +816,24 @@ NO explanations, NO markdown, JUST the JSON array."""
         else:
             filtered_clips.sort(key=lambda x: x['start'])
         clips_info = filtered_clips[:self.max_clips]
+        
+        # Programmatically eliminate clips that overlap with previously found clips
+        if eliminate_previous_clips and previous_clips:
+            before = len(clips_info)
+            clips_info = [
+                clip for clip in clips_info
+                if not any(
+                    clip['start'] < pc['end'] and clip['end'] > pc['start']
+                    for pc in previous_clips
+                )
+            ]
+            eliminated = before - len(clips_info)
+            if eliminated > 0:
+                logging.info(f"Eliminated {eliminated} clips overlapping with previous history")
+                logging.info(f"Returning {len(clips_info)} clips (requested {self.max_clips})")
+        
+        # Always save clip history so it's available when avoid_previous_clips is enabled
+        self._save_clip_history(video_path, clips_info, separate_files)
         
         # Log ratings
         logging.info("Clip ratings:")
@@ -662,10 +901,13 @@ NO explanations, NO markdown, JUST the JSON array."""
                 
                 # Save transcription data for this clip
                 clip_transcription = []
+                boundary_tolerance = 0.3
                 for word_data in transcription:
                     if 'timestamp' in word_data:
                         word_start, word_end = word_data['timestamp']
                         if word_start < end and word_end > start:
+                            if word_start < start - boundary_tolerance:
+                                continue
                             adjusted_word = word_data.copy()
                             adjusted_word['timestamp'] = (
                                 max(0, word_start - start),
@@ -677,6 +919,8 @@ NO explanations, NO markdown, JUST the JSON array."""
                         seg_start = word_data.get('start', 0)
                         seg_end = word_data.get('end', seg_start)
                         if seg_start < end and seg_end > start:
+                            if seg_start < start - boundary_tolerance:
+                                continue
                             adjusted_segment = word_data.copy()
                             adjusted_segment['start'] = max(0, seg_start - start)
                             adjusted_segment['end'] = min(end - start, seg_end - start)
@@ -690,6 +934,7 @@ NO explanations, NO markdown, JUST the JSON array."""
                     'clip_duration': end - start,
                     'original_video': video_path,
                     'transcription': clip_transcription,
+                    'title': clip_info.get('title', ''),
                     'note': 'This transcription is from the full video context, avoiding diarization warmup issues'
                 }
                 
@@ -715,7 +960,8 @@ NO explanations, NO markdown, JUST the JSON array."""
                     for p in output_paths:
                         print(f"file '{p.replace(os.sep, '/')}'", file=f)
                 subprocess.run(
-                    [ffmpeg, '-y', '-f', 'concat', '-safe', '0', '-i', list_file, '-c', 'copy', concat_path],
+                    [ffmpeg, '-y', '-f', 'concat', '-safe', '0', '-i', list_file,
+                     '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', concat_path],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     check=True

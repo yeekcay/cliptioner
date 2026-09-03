@@ -316,6 +316,14 @@ HTML = """
                 <input type="checkbox" id="sort_by_rating">
                 <label for="sort_by_rating">Sort by rating</label>
             </div>
+            <div class="checkbox-row">
+                <input type="checkbox" id="avoid_previous_clips" checked>
+                <label for="avoid_previous_clips">Avoid previously found clips <span style="font-weight:normal; font-size:0.85em; color:#888">(tells LLM to skip clips from previous runs)</span></label>
+            </div>
+            <div class="checkbox-row">
+                <input type="checkbox" id="eliminate_previous_clips" checked>
+                <label for="eliminate_previous_clips">Eliminate previously found clips <span style="font-weight:normal; font-size:0.85em; color:#888">(removes overlapping clips programmatically — may return fewer clips)</span></label>
+            </div>
         </div>
 
         <h2 style="margin-top:1.5rem">Caption Settings</h2>
@@ -358,6 +366,17 @@ HTML = """
                 <label for="diarize">Speaker diarization <span style="font-weight:normal; font-size:0.85em; color:#888">(different colors per speaker, requires HF token)</span></label>
             </div>
             <div id="speakerColors" style="margin-top:0.5rem; padding-left:1.5rem; display:none">
+                <div style="margin-bottom:0.5rem">
+                    <label for="speaker_count" style="font-size:0.85em; color:#888; display:block; margin-bottom:0.25rem">Speaker count (forces pyannote to use exactly N speakers)</label>
+                    <select id="speaker_count" style="font-size:0.85em; padding:0.2rem 0.4rem; background:#333; color:#fff; border:1px solid #555; border-radius:4px">
+                        <option value="">Auto (let pyannote decide)</option>
+                        <option value="2">2 speakers</option>
+                        <option value="3">3 speakers</option>
+                        <option value="4">4 speakers</option>
+                        <option value="5">5 speakers</option>
+                        <option value="6">6 speakers</option>
+                    </select>
+                </div>
                 <label style="font-size:0.85em; color:#888; display:block; margin-bottom:0.25rem">Speaker colors (click to customize)</label>
                 <div style="display:flex; flex-wrap:wrap; gap:0.75rem; align-items:center">
                     <div style="display:flex; align-items:center; gap:0.3rem">
@@ -378,6 +397,101 @@ HTML = """
                     </div>
                 </div>
             </div>
+            <details style="margin-top:0.75rem">
+                <summary style="cursor:pointer; font-size:0.9em; color:#aaa">Custom intro caption</summary>
+                <div style="margin-top:0.5rem; padding-left:0.5rem">
+                    <div class="checkbox-row" style="margin-bottom:0.5rem">
+                        <input type="checkbox" id="custom_caption_use_title">
+                        <label for="custom_caption_use_title">Use LLM clip title as intro caption <span style="font-weight:normal; font-size:0.85em; color:#888">(overrides text below with each clip's title)</span></label>
+                    </div>
+                    <div style="margin-bottom:0.4rem">
+                        <label for="custom_caption_text" style="font-size:0.85em; color:#888; display:block">Custom caption text (shown at start of each clip)</label>
+                        <input type="text" id="custom_caption_text" placeholder="e.g. Subscribe for more!" style="width:100%; font-size:0.8em">
+                    </div>
+                    <div class="row" style="gap:0.75rem">
+                        <div>
+                            <label for="custom_caption_duration" style="font-size:0.85em; color:#888">Duration (seconds)</label>
+                            <input type="number" id="custom_caption_duration" value="3" min="0.5" max="30" step="0.5" style="width:80px">
+                        </div>
+                        <div>
+                            <label for="custom_caption_position" style="font-size:0.85em; color:#888">Position</label>
+                            <select id="custom_caption_position">
+                                <option value="top">top</option>
+                                <option value="center" selected>center</option>
+                                <option value="bottom">bottom</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label for="custom_caption_color" style="font-size:0.85em; color:#888">Color</label>
+                            <input type="color" id="custom_caption_color" value="#FFFFFF" style="width:40px; height:28px; border:1px solid #555; border-radius:4px; cursor:pointer; background:none">
+                        </div>
+                        <div>
+                            <label for="custom_caption_font_size" style="font-size:0.85em; color:#888">Font size</label>
+                            <input type="number" id="custom_caption_font_size" value="80" min="20" max="200" style="width:70px">
+                        </div>
+                    </div>
+                </div>
+            </details>
+            <details style="margin-top:0.75rem">
+                <summary style="cursor:pointer; font-size:0.9em; color:#aaa">Audio overlays</summary>
+                <div style="margin-top:0.5rem; padding-left:0.5rem">
+                    <div style="margin-bottom:0.4rem">
+                        <label for="intro_audio" style="font-size:0.85em; color:#888; display:block">Intro audio (plays at clip start)</label>
+                        <div style="display:flex; gap:0.5rem">
+                            <input type="text" id="intro_audio" placeholder="Select audio file..." style="flex:1; font-size:0.8em">
+                            <button type="button" class="browse-btn" onclick="pickAudio('intro_audio')">Browse</button>
+                            <button type="button" class="browse-btn" onclick="document.getElementById('intro_audio').value=''" title="Clear">✕</button>
+                        </div>
+                    </div>
+                    <div style="margin-bottom:0.4rem">
+                        <label for="outro_audio" style="font-size:0.85em; color:#888; display:block">Outro audio (plays at clip end)</label>
+                        <div style="display:flex; gap:0.5rem">
+                            <input type="text" id="outro_audio" placeholder="Select audio file..." style="flex:1; font-size:0.8em">
+                            <button type="button" class="browse-btn" onclick="pickAudio('outro_audio')">Browse</button>
+                            <button type="button" class="browse-btn" onclick="document.getElementById('outro_audio').value=''" title="Clear">✕</button>
+                        </div>
+                    </div>
+                    <div style="margin-bottom:0.4rem">
+                        <label for="bg_audio" style="font-size:0.85em; color:#888; display:block">Background audio (plays during clip at reduced volume, multiple files play sequentially)</label>
+                        <div style="display:flex; gap:0.5rem">
+                            <input type="text" id="bg_audio" placeholder="Select audio files..." style="flex:1; font-size:0.8em">
+                            <button type="button" class="browse-btn" onclick="pickAudioMulti('bg_audio')">Browse</button>
+                            <button type="button" class="browse-btn" onclick="document.getElementById('bg_audio').value=''" title="Clear">✕</button>
+                        </div>
+                    </div>
+                    <div style="margin-bottom:0.4rem">
+                        <label style="font-size:0.85em; color:#888; display:flex; align-items:center; gap:0.4rem">
+                            <input type="checkbox" id="bg_loop" checked style="width:auto">
+                            Loop background audio sequence (restart from first file when all played)
+                        </label>
+                    </div>
+                    <div>
+                        <label for="bg_volume" style="font-size:0.85em; color:#888; display:block">Background volume: <span id="bg_volume_label">15%</span></label>
+                        <input type="range" id="bg_volume" min="0" max="100" value="15" style="width:100%">
+                    </div>
+                    <div style="margin-top:0.5rem; display:flex; gap:1rem; flex-wrap:wrap">
+                        <div>
+                            <label for="audio_mode" style="font-size:0.85em; color:#888; display:block">Audio mode</label>
+                            <select id="audio_mode" style="width:auto">
+                                <option value="overlap" selected>Overlap (mix-in)</option>
+                                <option value="extend">Extend (pad with transition)</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label for="audio_transition" style="font-size:0.85em; color:#888; display:block">Transition (extend mode)</label>
+                            <select id="audio_transition" style="width:auto">
+                                <option value="slideleft" selected>Slide left</option>
+                                <option value="slideright">Slide right</option>
+                                <option value="slideup">Slide up</option>
+                                <option value="slidedown">Slide down</option>
+                                <option value="fade">Fade</option>
+                                <option value="wipeleft">Wipe left</option>
+                                <option value="wiperight">Wipe right</option>
+                            </select>
+                        </div>
+                    </div>
+                </div>
+            </details>
         </div>
 
         <details id="apiSettings" style="margin-top:1rem">
@@ -428,13 +542,23 @@ HTML = """
     diarizeCheckbox.addEventListener('change', updateSpeakerColorsVisibility);
     updateSpeakerColorsVisibility();
 
-    // Toggle render mode dropdown visibility based on add_captions checkbox
+    // Update bg volume label on slider change
+    const bgVolSlider = document.getElementById('bg_volume');
+    const bgVolLabel = document.getElementById('bg_volume_label');
+    bgVolSlider.addEventListener('input', () => { bgVolLabel.textContent = bgVolSlider.value + '%'; });
+
+    // Toggle render mode dropdown visibility based on add_captions or custom caption being enabled
     const addCaptionsCheckbox = document.getElementById('add_captions');
+    const ccUseTitleCheckbox = document.getElementById('custom_caption_use_title');
+    const ccTextInput = document.getElementById('custom_caption_text');
     const renderModeDiv = document.getElementById('renderModeDiv');
     function updateRenderModeVisibility() {
-        renderModeDiv.style.display = addCaptionsCheckbox.checked ? 'block' : 'none';
+        const ccActive = ccUseTitleCheckbox.checked || (ccTextInput.value && ccTextInput.value.trim());
+        renderModeDiv.style.display = (addCaptionsCheckbox.checked || ccActive) ? 'block' : 'none';
     }
     addCaptionsCheckbox.addEventListener('change', updateRenderModeVisibility);
+    ccUseTitleCheckbox.addEventListener('change', updateRenderModeVisibility);
+    ccTextInput.addEventListener('input', updateRenderModeVisibility);
     updateRenderModeVisibility();
 
     function showToast(msg, type) {
@@ -483,6 +607,23 @@ HTML = """
             if (data.path) document.getElementById('background').value = data.path;
         }).catch(() => showToast('Could not open file picker', 'error'));
     });
+
+    function pickAudio(id) {
+        fetch('/pick/audio').then(r => r.json()).then(data => {
+            if (data.path) document.getElementById(id).value = data.path;
+        }).catch(() => showToast('Could not open file picker', 'error'));
+    }
+
+    function pickAudioMulti(id) {
+        fetch('/pick/audio-multi').then(r => r.json()).then(data => {
+            if (data.paths && data.paths.length) {
+                document.getElementById(id).value = data.paths.join(', ');
+            }
+        }).catch(() => showToast('Could not open file picker', 'error'));
+    }
+
+    window.pickAudio = pickAudio;
+    window.pickAudioMulti = pickAudioMulti;
 
     // Load saved API keys on startup
     fetch('/keys').then(r => r.json()).then(data => {
@@ -570,7 +711,7 @@ HTML = """
                 }
             });
     }
-    fetchOllamaModels(5);
+    setTimeout(() => fetchOllamaModels(8), 2000);
 
     function get(id) { return document.getElementById(id).value; }
     function getNum(id) { return document.getElementById(id).value; }
@@ -613,6 +754,7 @@ HTML = """
             no_punctuation: getCheck('no_punctuation'),
             single_color: getCheck('single_color'),
             diarize: getCheck('diarize'),
+            speaker_count: get('speaker_count') || null,
             speaker_colors: getCheck('diarize') ? JSON.stringify({
                 'SPEAKER_00': document.getElementById('spk_color_0').value,
                 'SPEAKER_01': document.getElementById('spk_color_1').value,
@@ -631,9 +773,25 @@ HTML = """
             custom_prompt: get('custom_prompt'),
             separate_clips: getCheck('separate_clips'),
             sort_by_rating: getCheck('sort_by_rating'),
+            avoid_previous_clips: getCheck('avoid_previous_clips'),
+            eliminate_previous_clips: getCheck('eliminate_previous_clips'),
             use_openrouter: llmBackend.value === 'openrouter',
             openrouter_key: get('openrouter_key'),
-            openrouter_model: get('openrouter_model')
+            openrouter_model: get('openrouter_model'),
+            intro_audio: get('intro_audio') || null,
+            outro_audio: get('outro_audio') || null,
+            bg_audio: (get('bg_audio') || '').split(',')[0].trim() || null,
+            bg_audio_paths: (get('bg_audio') || '').split(',').map(s => s.trim()).filter(Boolean),
+            bg_volume: parseInt(document.getElementById('bg_volume').value) / 100,
+            bg_loop: document.getElementById('bg_loop').checked,
+            audio_mode: get('audio_mode'),
+            audio_transition: get('audio_transition'),
+            custom_caption_text: get('custom_caption_text') || null,
+            custom_caption_use_title: getCheck('custom_caption_use_title'),
+            custom_caption_duration: getNum('custom_caption_duration') || 3,
+            custom_caption_position: get('custom_caption_position') || 'center',
+            custom_caption_color: get('custom_caption_color') || '#FFFFFF',
+            custom_caption_font_size: getNum('custom_caption_font_size') || 80
         };
 
         try {
@@ -743,6 +901,10 @@ def _build_command(params: dict) -> list:
             cmd.append('--separate-clips')
         if params.get('sort_by_rating'):
             cmd.append('--sort-by-rating')
+        if params.get('avoid_previous_clips'):
+            cmd.append('--avoid-previous-clips')
+        if params.get('eliminate_previous_clips'):
+            cmd.append('--eliminate-previous-clips')
         if params.get('use_openrouter'):
             cmd.append('--use-openrouter')
         if params.get('openrouter_key'):
@@ -771,8 +933,40 @@ def _build_command(params: dict) -> list:
         cmd.append('--diarize')
     else:
         cmd.append('--no-diarize')
+    if params.get('speaker_count'):
+        cmd.extend(['--min-speakers', str(params['speaker_count'])])
+        cmd.extend(['--max-speakers', str(params['speaker_count'])])
     if params.get('speaker_colors'):
         cmd.extend(['--speaker-colors', params['speaker_colors']])
+    if params.get('intro_audio'):
+        cmd.extend(['--intro-audio', params['intro_audio']])
+    if params.get('outro_audio'):
+        cmd.extend(['--outro-audio', params['outro_audio']])
+    if params.get('bg_audio'):
+        cmd.extend(['--bg-audio', params['bg_audio']])
+    if params.get('bg_audio_paths') and len(params['bg_audio_paths']) > 0:
+        cmd.extend(['--bg-audio-paths', ','.join(params['bg_audio_paths'])])
+    if params.get('bg_volume') is not None:
+        cmd.extend(['--bg-volume', str(params['bg_volume'])])
+    if params.get('bg_loop'):
+        cmd.append('--bg-loop')
+    else:
+        cmd.append('--no-bg-loop')
+    if params.get('audio_mode'):
+        cmd.extend(['--audio-mode', params['audio_mode']])
+    if params.get('audio_transition'):
+        cmd.extend(['--audio-transition', params['audio_transition']])
+
+    # Custom caption options
+    if params.get('custom_caption_text') or params.get('custom_caption_use_title'):
+        if params.get('custom_caption_use_title'):
+            cmd.append('--custom-caption-use-title')
+        elif params.get('custom_caption_text'):
+            cmd.extend(['--custom-caption-text', params['custom_caption_text']])
+        cmd.extend(['--custom-caption-duration', str(params.get('custom_caption_duration', 3))])
+        cmd.extend(['--custom-caption-position', params.get('custom_caption_position', 'center')])
+        cmd.extend(['--custom-caption-color', params.get('custom_caption_color', '#FFFFFF')])
+        cmd.extend(['--custom-caption-font-size', str(params.get('custom_caption_font_size', 80))])
 
     return cmd
 
@@ -834,8 +1028,11 @@ def _build_argv(params: dict) -> list:
     return _build_command(params)[2:]  # strip sys.executable and 'cli.py'
 
 
+_active_process = None
+
 def _run_job(params: dict, q: queue.Queue) -> None:
     """Run cli.py in a subprocess and stream lines to a queue."""
+    global _active_process
     try:
         if getattr(sys, 'frozen', False):
             _run_in_process(params, q)
@@ -851,6 +1048,7 @@ def _run_job(params: dict, q: queue.Queue) -> None:
                 bufsize=1,
                 cwd=cwd,
             )
+            _active_process = process
             for line in process.stdout:
                 q.put(line.rstrip())
             process.stdout.close()
@@ -892,6 +1090,58 @@ def pick_file():
     return jsonify({'path': result['path']})
 
 
+@app.route('/pick/audio')
+def pick_audio():
+    """Open a native file picker for a single audio file."""
+    import threading
+    result = {'path': ''}
+    def _pick():
+        try:
+            import tkinter as tk
+            from tkinter import filedialog
+            root = tk.Tk()
+            root.withdraw()
+            root.attributes('-topmost', True)
+            path = filedialog.askopenfilename(
+                title='Select audio file',
+                filetypes=[('Audio files', '*.mp3 *.wav *.aac *.flac *.ogg *.m4a *.wma'), ('All files', '*.*')]
+            )
+            root.destroy()
+            result['path'] = path or ''
+        except Exception:
+            result['path'] = ''
+    t = threading.Thread(target=_pick)
+    t.start()
+    t.join(timeout=60)
+    return jsonify({'path': result['path']})
+
+
+@app.route('/pick/audio-multi')
+def pick_audio_multi():
+    """Open a native file picker for multiple audio files."""
+    import threading
+    result = {'paths': []}
+    def _pick():
+        try:
+            import tkinter as tk
+            from tkinter import filedialog
+            root = tk.Tk()
+            root.withdraw()
+            root.attributes('-topmost', True)
+            paths = filedialog.askopenfilenames(
+                title='Select audio files (in playback order)',
+                filetypes=[('Audio files', '*.mp3 *.wav *.aac *.flac *.ogg *.m4a *.wma'), ('All files', '*.*')]
+            )
+            root.destroy()
+            result['paths'] = list(paths) if paths else []
+        except Exception:
+            result['paths'] = []
+    t = threading.Thread(target=_pick)
+    t.start()
+    t.join(timeout=60)
+    return jsonify({'paths': result['paths']})
+
+
 @app.route('/pick/folder')
 def pick_folder():
     """Open a native folder picker dialog and return the selected path."""
@@ -922,7 +1172,7 @@ def ollama_models():
     import json as _json
     try:
         req = urllib.request.Request('http://127.0.0.1:11434/api/tags')
-        with urllib.request.urlopen(req, timeout=3) as resp:
+        with urllib.request.urlopen(req, timeout=5) as resp:
             data = _json.loads(resp.read())
         models = [m['name'] for m in data.get('models', [])]
         return jsonify({'models': models})
@@ -1028,13 +1278,15 @@ if __name__ == '__main__':
     import webview
     import subprocess
     import shutil
+    import atexit
 
-    # Auto-start Ollama if not already running
     def ensure_ollama():
+        global _ollama_started_by_us
         try:
             import urllib.request
             req = urllib.request.Request('http://127.0.0.1:11434/api/tags')
             urllib.request.urlopen(req, timeout=2)
+            _ollama_started_by_us = False
         except Exception:
             ollama_exe = shutil.which('ollama')
             if ollama_exe:
@@ -1043,9 +1295,11 @@ if __name__ == '__main__':
                                      stdout=subprocess.DEVNULL,
                                      stderr=subprocess.DEVNULL,
                                      creationflags=0x00000008)  # DETACHED_PROCESS
+                    _ollama_started_by_us = True
                 except Exception:
-                    pass
+                    _ollama_started_by_us = False
 
+    _ollama_started_by_us = False
     ensure_ollama()
 
     def start_server():
@@ -1056,6 +1310,22 @@ if __name__ == '__main__':
 
     import time
     time.sleep(1)
+
+    def on_closing():
+        global _active_process
+        if _active_process and _active_process.poll() is None:
+            try:
+                _active_process.terminate()
+            except Exception:
+                pass
+        if _ollama_started_by_us:
+            try:
+                subprocess.run(['taskkill', '/F', '/IM', 'ollama.exe'],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception:
+                pass
+
+    atexit.register(on_closing)
 
     webview.create_window('Cliptioner', 'http://127.0.0.1:5000', width=1200, height=800, min_size=(900, 600))
     webview.start()

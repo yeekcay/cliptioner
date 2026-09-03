@@ -18,6 +18,15 @@ import config
 from config import (
     ENABLE_DIARIZATION,
     INPUT_VIDEOS_DIR,
+    INTRO_AUDIO_PATH,
+    OUTRO_AUDIO_PATH,
+    BACKGROUND_AUDIO_PATH,
+    BACKGROUND_AUDIO_PATHS,
+    BACKGROUND_AUDIO_VOLUME,
+    BACKGROUND_AUDIO_LOOP,
+    AUDIO_MODE,
+    AUDIO_TRANSITION,
+    AUDIO_TRANSITION_DURATION,
     LLM_MAX_CLIPS,
     LLM_MAX_CLIP_DURATION,
     LLM_MIN_CLIP_DURATION,
@@ -34,6 +43,7 @@ from config import (
 from main import start_process, delete_temp_folder, VideoCreation
 from modules.captioner.ffmpeg_renderer import render as render_ffmpeg
 from modules.captioner.ffmpeg_renderer import render_clip as render_clip_ffmpeg
+from modules.captioner.ffmpeg_renderer import mix_bg_audio_over_video
 from modules.clipper import LLMClipExtractor
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -137,12 +147,18 @@ def process(
     no_punctuation: bool = typer.Option(False, '--no-punctuation', help='Remove punctuation from captions.'),
     whisper_model: str = typer.Option(WHISPERX_MODEL, '--whisper-model', help='WhisperX model for transcription.'),
     diarize: bool = typer.Option(ENABLE_DIARIZATION, '--diarize/--no-diarize', help='Enable speaker diarization (requires HuggingFace token).'),
+    min_speakers: Optional[int] = typer.Option(None, '--min-speakers', help='Minimum number of speakers for diarization. Forces pyannote to find at least this many.'),
+    max_speakers: Optional[int] = typer.Option(None, '--max-speakers', help='Maximum number of speakers for diarization. Forces pyannote to cluster into at most this many.'),
     orientation: str = typer.Option('vertical', '--orientation', help='Video orientation: vertical (1080x1920) or horizontal (1920x1080).'),
     speaker_colors: Optional[str] = typer.Option(None, '--speaker-colors', help='Custom speaker colors as JSON: {"SPEAKER_00":"#FF0000","SPEAKER_01":"#00FF00"}'),
 ):
     """Add captions to one or more videos."""
     import config as _cfg
     _cfg.ENABLE_DIARIZATION = diarize
+    if min_speakers is not None:
+        _cfg.MIN_SPEAKERS = min_speakers
+    if max_speakers is not None:
+        _cfg.MAX_SPEAKERS = max_speakers
     if orientation == 'horizontal':
         _cfg.FULL_RESOLUTION = (1920, 1080)
     else:
@@ -190,13 +206,46 @@ def extract(
     no_punctuation: bool = typer.Option(False, '--no-punctuation', help='Remove punctuation from captions.'),
     skip_first_seconds: float = typer.Option(30.0, '--skip-first-seconds', help='Filter clips starting before this many seconds (only for videos > 60s). Set 0 to disable.'),
     diarize: bool = typer.Option(ENABLE_DIARIZATION, '--diarize/--no-diarize', help='Enable speaker diarization (requires HuggingFace token).'),
+    min_speakers: Optional[int] = typer.Option(None, '--min-speakers', help='Minimum number of speakers for diarization. Forces pyannote to find at least this many.'),
+    max_speakers: Optional[int] = typer.Option(None, '--max-speakers', help='Maximum number of speakers for diarization. Forces pyannote to cluster into at most this many.'),
     orientation: str = typer.Option('vertical', '--orientation', help='Video orientation: vertical (1080x1920) or horizontal (1920x1080).'),
     speaker_colors: Optional[str] = typer.Option(None, '--speaker-colors', help='Custom speaker colors as JSON: {"SPEAKER_00":"#FF0000","SPEAKER_01":"#00FF00"}'),
+    intro_audio: Optional[str] = typer.Option(None, '--intro-audio', help='Path to audio file played at the beginning of each clip (overlaps clip audio).'),
+    outro_audio: Optional[str] = typer.Option(None, '--outro-audio', help='Path to audio file played at the end of each clip (overlaps clip audio).'),
+    bg_audio: Optional[str] = typer.Option(None, '--bg-audio', help='Path to background audio file played during clip at reduced volume.'),
+    bg_audio_paths: Optional[str] = typer.Option(None, '--bg-audio-paths', help='Comma-separated list of background audio files played sequentially during clip.'),
+    bg_volume: float = typer.Option(BACKGROUND_AUDIO_VOLUME, '--bg-volume', help='Background audio volume (0.0-1.0). Default: 0.15'),
+    bg_loop: bool = typer.Option(BACKGROUND_AUDIO_LOOP, '--bg-loop/--no-bg-loop', help='Loop background audio sequence if it runs out before clip ends. Default: enabled'),
+    audio_mode: str = typer.Option(AUDIO_MODE, '--audio-mode', help='Audio overlay mode: overlap (mix-in, no duration change) or extend (pad before/after clip with transition). Default: overlap'),
+    audio_transition: str = typer.Option(AUDIO_TRANSITION, '--audio-transition', help='Transition effect for extend mode: slideleft, slideright, slideup, slidedown, fade, wipeleft, wiperight. Default: slideleft'),
+    audio_transition_duration: float = typer.Option(AUDIO_TRANSITION_DURATION, '--audio-transition-duration', help='Transition duration in seconds for extend mode. Default: 0.5'),
     single_pass: bool = typer.Option(False, '--single-pass', help='Single-pass mode: extract + caption in one ffmpeg call per clip (faster, less disk space). Default: two-step (extract raw clips, then caption separately).'),
+    custom_caption_text: Optional[str] = typer.Option(None, '--custom-caption-text', help='Custom text to show at the beginning of each clip (e.g. "Subscribe for more!").'),
+    custom_caption_duration: float = typer.Option(3.0, '--custom-caption-duration', help='How long the custom caption stays on screen (seconds). Default: 3.0'),
+    custom_caption_position: str = typer.Option('center', '--custom-caption-position', help='Position for custom caption: top, center, bottom. Default: center'),
+    custom_caption_color: str = typer.Option('#FFFFFF', '--custom-caption-color', help='Text color for custom caption (hex). Default: #FFFFFF'),
+    custom_caption_font_size: int = typer.Option(80, '--custom-caption-font-size', help='Font size for custom caption. Default: 80'),
+    custom_caption_use_title: bool = typer.Option(False, '--custom-caption-use-title', help='Use the LLM-generated clip title as the custom intro caption text for each clip.'),
+    avoid_previous_clips: bool = typer.Option(False, '--avoid-previous-clips', help='Tell the LLM to avoid clips found in previous runs for this video.'),
+    eliminate_previous_clips: bool = typer.Option(False, '--eliminate-previous-clips', help='Programmatically remove clips that overlap with previously found clips.'),
 ):
     """Extract interesting clips from a long video using an LLM."""
     import config as _cfg
     _cfg.ENABLE_DIARIZATION = diarize
+    if min_speakers is not None:
+        _cfg.MIN_SPEAKERS = min_speakers
+    if max_speakers is not None:
+        _cfg.MAX_SPEAKERS = max_speakers
+    _cfg.INTRO_AUDIO_PATH = intro_audio
+    _cfg.OUTRO_AUDIO_PATH = outro_audio
+    _cfg.BACKGROUND_AUDIO_PATH = bg_audio
+    if bg_audio_paths:
+        _cfg.BACKGROUND_AUDIO_PATHS = [p.strip() for p in bg_audio_paths.split(',') if p.strip()]
+    _cfg.BACKGROUND_AUDIO_VOLUME = bg_volume
+    _cfg.BACKGROUND_AUDIO_LOOP = bg_loop
+    _cfg.AUDIO_MODE = audio_mode
+    _cfg.AUDIO_TRANSITION = audio_transition
+    _cfg.AUDIO_TRANSITION_DURATION = audio_transition_duration
     if orientation == 'horizontal':
         _cfg.FULL_RESOLUTION = (1920, 1080)
     else:
@@ -213,6 +262,22 @@ def extract(
     logging.info('LLM CLIP EXTRACTION MODE')
     logging.info('=' * 60)
 
+    # Build custom caption base dict if text is provided or use_title is enabled
+    custom_caption = None
+    if custom_caption_text or custom_caption_use_title:
+        custom_caption = {
+            'text': custom_caption_text or '',
+            'duration': custom_caption_duration,
+            'position': custom_caption_position,
+            'color': custom_caption_color,
+            'font_size': custom_caption_font_size,
+            'use_title': custom_caption_use_title,
+        }
+        if custom_caption_use_title:
+            logging.info(f'Custom caption: using LLM clip titles ({custom_caption_duration}s, {custom_caption_position}, {custom_caption_color})')
+        else:
+            logging.info(f'Custom caption: "{custom_caption_text}" ({custom_caption_duration}s, {custom_caption_position}, {custom_caption_color})')
+
     if not os.path.exists(input):
         raise typer.BadParameter(f'Input video not found: {input}')
 
@@ -227,7 +292,7 @@ def extract(
     transcribe_start = time.time()
 
     vc = VideoCreation(clip=None, video_path=input, whisper_model=whisper_model)
-    transcription = vc.create_transcription(audio_path=input)
+    transcription = vc.get_transcription()
 
     transcribe_time = time.time() - transcribe_start
     logging.info(f'✅ Transcription complete: {transcribe_time:.1f}s ({transcribe_time/60:.1f} min).')
@@ -249,7 +314,7 @@ def extract(
     logging.info('Analyzing transcript with LLM and extracting clips...')
     extraction_start = time.time()
     
-    if single_pass and add_captions:
+    if single_pass and (add_captions or custom_caption):
         # Single-pass mode: get clip plans, then extract+caption in one ffmpeg call per clip
         clips_info = extractor.extract_clips(
             input,
@@ -260,6 +325,8 @@ def extract(
             separate_files=separate_clips,
             skip_first_seconds=skip_first_seconds,
             plan_only=True,
+            avoid_previous_clips=avoid_previous_clips,
+            eliminate_previous_clips=eliminate_previous_clips,
         )
         extraction_time = time.time() - extraction_start
         logging.info(f'✅ LLM analysis complete: {extraction_time:.1f}s ({extraction_time/60:.1f} min)')
@@ -298,10 +365,21 @@ def extract(
                     output_filename = f'{base}_{counter}.mp4'
                     output_path = os.path.join(output, output_filename)
                 
+                # When concatenating, skip bg audio per-clip (it will be mixed over the full video after concat)
+                per_clip_bg_audio = bg_audio if separate_clips else None
+                per_clip_bg_paths = _cfg.BACKGROUND_AUDIO_PATHS if (bg_audio_paths and separate_clips) else None
+
+                # Build per-clip custom caption (use title if enabled)
+                clip_custom_caption = None
+                if custom_caption:
+                    clip_custom_caption = dict(custom_caption)
+                    if custom_caption.get('use_title'):
+                        clip_custom_caption['text'] = clip_info.get('title', f'Clip {idx+1}')
+
                 render_clip_ffmpeg(
                     input,
                     output_path,
-                    transcription,
+                    transcription if add_captions else [],
                     clip_start=start,
                     clip_end=end,
                     caption_position=caption_position,
@@ -309,8 +387,15 @@ def extract(
                     max_words=max_words,
                     remove_punctuation=no_punctuation,
                     resolution=config.FULL_RESOLUTION,
+                    intro_audio=intro_audio,
+                    outro_audio=outro_audio,
+                    bg_audio=per_clip_bg_audio,
+                    bg_audio_paths=per_clip_bg_paths,
+                    bg_volume=bg_volume,
+                    bg_loop=bg_loop,
+                    custom_caption=clip_custom_caption,
                 )
-                
+
                 captioned_clips.append(output_path)
                 logging.info(f'✅ Saved: {output_filename}')
             except Exception as e:
@@ -321,6 +406,51 @@ def extract(
         
         caption_time = time.time() - caption_start
         logging.info(f'✅ Captioning complete: {caption_time:.1f}s ({caption_time/60:.1f} min)')
+        
+        # Concatenate captioned clips if not separate
+        if not separate_clips and len(captioned_clips) > 1:
+            logging.info('Concatenating captioned clips into one video...')
+            try:
+                import subprocess as _sp
+                import shutil as _shutil
+                ffmpeg_exe = _shutil.which('ffmpeg') or 'ffmpeg'
+                concat_path = os.path.join(output, 'all_clips_captioned_combined.mp4')
+                list_file = os.path.join(output, '.concat_captioned_list.txt')
+                with open(list_file, 'w', encoding='utf-8') as f:
+                    for p in captioned_clips:
+                        print(f"file '{os.path.abspath(p).replace(os.sep, '/')}'", file=f)
+                _sp.run(
+                    [ffmpeg_exe, '-y', '-f', 'concat', '-safe', '0', '-i', list_file,
+                     '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', concat_path],
+                    stdout=_sp.PIPE, stderr=_sp.PIPE, check=True, text=True
+                )
+                os.remove(list_file)
+                logging.info(f'✅ Concatenated captioned video saved: {concat_path}')
+
+                # Mix bg audio over the full concatenated video
+                bg_paths = _cfg.BACKGROUND_AUDIO_PATHS if bg_audio_paths else ([bg_audio] if bg_audio else None)
+                if bg_paths:
+                    final_path = os.path.join(output, 'all_clips_final.mp4')
+                    mix_bg_audio_over_video(concat_path, final_path, bg_paths, bg_volume, bg_loop)
+                    try:
+                        os.remove(concat_path)
+                    except OSError:
+                        pass
+                    logging.info(f'✅ Final video with bg audio: {final_path}')
+                else:
+                    final_path = concat_path
+
+                # Clean up individual clips after successful concatenation
+                cleaned = 0
+                for clip_file in captioned_clips:
+                    try:
+                        os.remove(clip_file)
+                        cleaned += 1
+                    except OSError as e:
+                        logging.warning(f'Failed to remove {clip_file}: {e}')
+                logging.info(f'🧹 Cleaned up {cleaned}/{len(captioned_clips)} individual clip files')
+            except Exception as e:
+                logging.error(f'Failed to concatenate captioned clips: {e}')
         
         total_time = time.time() - workflow_start
         logging.info('=' * 60)
@@ -341,14 +471,19 @@ def extract(
         sort_by_rating=sort_by_rating,
         separate_files=separate_clips,
         skip_first_seconds=skip_first_seconds,
+        avoid_previous_clips=avoid_previous_clips,
+        eliminate_previous_clips=eliminate_previous_clips,
     )
     extraction_time = time.time() - extraction_start
     logging.info(f'✅ Extraction complete: {extraction_time:.1f}s ({extraction_time/60:.1f} min)')
 
-    if add_captions and output_paths:
+    if (add_captions or custom_caption) and output_paths:
         logging.info('')
         logging.info('=' * 60)
-        logging.info('ADDING CAPTIONS TO EXTRACTED CLIPS')
+        if add_captions:
+            logging.info('ADDING CAPTIONS TO EXTRACTED CLIPS')
+        else:
+            logging.info('ADDING CUSTOM CAPTION TO EXTRACTED CLIPS')
         logging.info('=' * 60)
 
         caption_start = time.time()
@@ -371,6 +506,27 @@ def extract(
                 )
                 clip_transcription = clip_vc.get_transcription()
 
+                # If add_captions is off, suppress transcription captions (only custom caption)
+                if not add_captions:
+                    clip_transcription = []
+
+                # Read clip title from saved transcription JSON for use_title mode
+                clip_custom_caption = None
+                if custom_caption:
+                    clip_custom_caption = dict(custom_caption)
+                    if custom_caption.get('use_title'):
+                        clip_title = ''
+                        trans_json = os.path.splitext(clip_path)[0] + '_transcription.json'
+                        if os.path.exists(trans_json):
+                            try:
+                                import json as _json
+                                with open(trans_json, 'r', encoding='utf-8') as f:
+                                    td = _json.load(f)
+                                clip_title = td.get('title', '')
+                            except Exception:
+                                pass
+                        clip_custom_caption['text'] = clip_title or os.path.splitext(os.path.basename(clip_path))[0]
+
                 output_filename = os.path.splitext(os.path.basename(clip_path))[0] + '_captioned.mp4'
                 output_path = os.path.join(output, output_filename)
                 
@@ -383,6 +539,10 @@ def extract(
                     output_filename = f'{base}_{counter}.mp4'
                     output_path = os.path.join(output, output_filename)
 
+                # When concatenating, skip bg audio per-clip (it will be mixed over the full video after concat)
+                per_clip_bg_audio = bg_audio if separate_clips else None
+                per_clip_bg_paths = _cfg.BACKGROUND_AUDIO_PATHS if (bg_audio_paths and separate_clips) else None
+
                 render_ffmpeg(
                     clip_path,
                     output_path,
@@ -392,10 +552,24 @@ def extract(
                     max_words=max_words,
                     remove_punctuation=no_punctuation,
                     resolution=config.FULL_RESOLUTION,
+                    intro_audio=intro_audio,
+                    outro_audio=outro_audio,
+                    bg_audio=per_clip_bg_audio,
+                    bg_audio_paths=per_clip_bg_paths,
+                    bg_volume=bg_volume,
+                    bg_loop=bg_loop,
+                    custom_caption=clip_custom_caption,
                 )
 
                 captioned_clips.append(output_path)
                 logging.info(f'✅ Saved: {output_filename}')
+
+                # Clean up raw clip after successful captioning (separate-files mode only)
+                if separate_clips and os.path.exists(clip_path):
+                    try:
+                        os.remove(clip_path)
+                    except OSError:
+                        pass
             except Exception as e:
                 logging.error(f'Failed to caption {clip_path}: {e}')
                 import traceback
@@ -404,6 +578,51 @@ def extract(
 
         caption_time = time.time() - caption_start
         logging.info(f'✅ Captioning complete: {caption_time:.1f}s ({caption_time/60:.1f} min)')
+
+        # Concatenate captioned clips if not separate
+        if not separate_clips and len(captioned_clips) > 1:
+            logging.info('Concatenating captioned clips into one video...')
+            try:
+                import subprocess as _sp
+                import shutil as _shutil
+                ffmpeg_exe = _shutil.which('ffmpeg') or 'ffmpeg'
+                concat_path = os.path.join(output, 'all_clips_captioned_combined.mp4')
+                list_file = os.path.join(output, '.concat_captioned_list.txt')
+                with open(list_file, 'w', encoding='utf-8') as f:
+                    for p in captioned_clips:
+                        print(f"file '{os.path.abspath(p).replace(os.sep, '/')}'", file=f)
+                _sp.run(
+                    [ffmpeg_exe, '-y', '-f', 'concat', '-safe', '0', '-i', list_file,
+                     '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', concat_path],
+                    stdout=_sp.PIPE, stderr=_sp.PIPE, check=True, text=True
+                )
+                os.remove(list_file)
+                logging.info(f'✅ Concatenated captioned video saved: {concat_path}')
+
+                # Mix bg audio over the full concatenated video
+                bg_paths = _cfg.BACKGROUND_AUDIO_PATHS if bg_audio_paths else ([bg_audio] if bg_audio else None)
+                if bg_paths:
+                    final_path = os.path.join(output, 'all_clips_final.mp4')
+                    mix_bg_audio_over_video(concat_path, final_path, bg_paths, bg_volume, bg_loop)
+                    try:
+                        os.remove(concat_path)
+                    except OSError:
+                        pass
+                    logging.info(f'✅ Final video with bg audio: {final_path}')
+                else:
+                    final_path = concat_path
+
+                # Clean up individual clips after successful concatenation
+                cleaned = 0
+                for clip_file in captioned_clips:
+                    try:
+                        os.remove(clip_file)
+                        cleaned += 1
+                    except OSError as e:
+                        logging.warning(f'Failed to remove {clip_file}: {e}')
+                logging.info(f'🧹 Cleaned up {cleaned}/{len(captioned_clips)} individual clip files')
+            except Exception as e:
+                logging.error(f'Failed to concatenate captioned clips: {e}')
 
         total_time = time.time() - workflow_start
         logging.info('=' * 60)

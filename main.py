@@ -54,8 +54,6 @@ from config import (
     BATCH_SIZE,
     HUGGINGFACE_TOKEN,
     SHOW_SPEAKER_LABELS,
-    MIN_SPEAKERS,
-    MAX_SPEAKERS,
     SPEAKER_DOMINANCE_THRESHOLD,
     get_speaker_color,
     DEFAULT_SPEAKER_COLOR,
@@ -332,6 +330,37 @@ class VideoCreation:
         os.makedirs(TRANSCRIPTIONS_DIR, exist_ok=True)
         return os.path.join(TRANSCRIPTIONS_DIR, f"{video_basename}_{model_name}.json")
 
+    def _get_file_hash(self, file_path, max_size=500*1024*1024):
+        """Compute a quick hash of a file using size + first/last/middle chunks.
+        Full hash of a 4-hour video would take too long, so we sample."""
+        import hashlib
+        try:
+            file_size = os.path.getsize(file_path)
+            if file_size <= max_size:
+                # Small enough to hash fully
+                h = hashlib.md5()
+                with open(file_path, 'rb') as f:
+                    for chunk in iter(lambda: f.read(8192), b''):
+                        h.update(chunk)
+                return f"{file_size}_{h.hexdigest()}"
+            else:
+                # Large file: hash first 1MB, middle 1MB, last 1MB + size
+                h = hashlib.md5()
+                chunk_size = 1024 * 1024  # 1MB
+                with open(file_path, 'rb') as f:
+                    # First 1MB
+                    h.update(f.read(chunk_size))
+                    # Middle 1MB
+                    mid = file_size // 2
+                    f.seek(mid)
+                    h.update(f.read(chunk_size))
+                    # Last 1MB
+                    f.seek(file_size - chunk_size)
+                    h.update(f.read(chunk_size))
+                return f"{file_size}_{h.hexdigest()}"
+        except Exception:
+            return None
+
     def load_saved_transcription(self):
         """Load saved transcription file if it exists (from clipper or cache)."""
         import json
@@ -360,7 +389,7 @@ class VideoCreation:
             except Exception as e:
                 logging.warning(f"Failed to load clipper transcription file: {e}")
         
-        # 2. Try to load from the transcription cache
+        # 2. Try to load from the transcription cache (with file hash verification)
         cache_path = self._get_cache_path()
         if cache_path and os.path.exists(cache_path):
             try:
@@ -368,9 +397,24 @@ class VideoCreation:
                     data = json.load(f)
                 transcription = data.get('transcription', [])
                 if transcription:
-                    logging.info(f"Loaded transcription from cache: {cache_path}")
-                    logging.info(f"  Segments: {len(transcription)}")
-                    return transcription
+                    # Verify file hash if present in cache
+                    cached_hash = data.get('file_hash')
+                    current_hash = self._get_file_hash(video_path)
+                    if cached_hash and current_hash and cached_hash != current_hash:
+                        logging.info(f"Cache file hash mismatch (video changed?), re-transcribing...")
+                    else:
+                        # Verify speaker count settings match
+                        import config as _cfg
+                        cached_min = data.get('min_speakers')
+                        cached_max = data.get('max_speakers')
+                        current_min = getattr(_cfg, 'MIN_SPEAKERS', None)
+                        current_max = getattr(_cfg, 'MAX_SPEAKERS', None)
+                        if cached_min != current_min or cached_max != current_max:
+                            logging.info(f"Cache speaker count mismatch (was min={cached_min}/max={cached_max}, now min={current_min}/max={current_max}), re-transcribing...")
+                        else:
+                            logging.info(f"Loaded transcription from cache: {cache_path}")
+                            logging.info(f"  Segments: {len(transcription)}")
+                            return transcription
             except Exception as e:
                 logging.warning(f"Failed to load transcription cache: {e}")
         
@@ -386,12 +430,17 @@ class VideoCreation:
             return
         
         try:
+            import config as _cfg
+            file_hash = self._get_file_hash(getattr(self, 'video_path', None))
             os.makedirs(os.path.dirname(cache_path), exist_ok=True)
             with open(cache_path, 'w', encoding='utf-8') as f:
                 json.dump({
                     'transcription': transcription,
                     'model': getattr(self, 'whisper_model', WHISPERX_MODEL),
                     'enable_diarization': config.ENABLE_DIARIZATION,
+                    'file_hash': file_hash,
+                    'min_speakers': getattr(_cfg, 'MIN_SPEAKERS', None),
+                    'max_speakers': getattr(_cfg, 'MAX_SPEAKERS', None),
                     'count': len(transcription)
                 }, f, indent=2, ensure_ascii=False)
             logging.info(f"Saved transcription cache to: {cache_path}")
@@ -546,11 +595,13 @@ class VideoCreation:
                     logging.info("Diarization model loaded successfully.")
                     
                     # Run diarization with optional speaker count hints
+                    # Read from config at runtime (CLI may override these)
+                    import config as _cfg
                     diarize_kwargs = {}
-                    if MIN_SPEAKERS is not None:
-                        diarize_kwargs['min_speakers'] = MIN_SPEAKERS
-                    if MAX_SPEAKERS is not None:
-                        diarize_kwargs['max_speakers'] = MAX_SPEAKERS
+                    if getattr(_cfg, 'MIN_SPEAKERS', None) is not None:
+                        diarize_kwargs['min_speakers'] = _cfg.MIN_SPEAKERS
+                    if getattr(_cfg, 'MAX_SPEAKERS', None) is not None:
+                        diarize_kwargs['max_speakers'] = _cfg.MAX_SPEAKERS
                     
                     # Pass audio as waveform dict (already loaded by WhisperX)
                     audio_input = {

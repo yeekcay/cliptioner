@@ -56,3 +56,27 @@ installer_output/
 
 # Assets (icons, images not needed for source)
 assets/
+
+# AI agent / IDE instructions
+.windsurf/
+.devin/
+.cursor/
+.cursorignore
+.github/copilot/
+CLAUDE.md
+.claude/
+*.agent.md
+*.ai_instructions.md
+
+# Local convenience scripts
+start.bat
+*.bat.local
+
+# Internal notes / AI-generated docs
+docs/improvements.md
+merge_history.py
+progress.txt
+
+# Clip history (user-specific)
+*_clip_history.json
+*_clip_history_concat.json

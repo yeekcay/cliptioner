@@ -74,7 +74,7 @@ python cli.py extract --input long_video.mp4 \
 | `--custom-prompt` | Custom instructions for the LLM | None |
 | `--sort-by-rating` | Sort clips by LLM rating | False |
 | `--add-captions` | Automatically caption extracted clips | False |
-| `--whisper-model` | WhisperX model | `large-v2` |
+| `--whisper-model` | WhisperX model | `large-v3` |
 | `--separate-clips` | Save clips as separate files | False |
 | `--use-openrouter` | Use OpenRouter API | False |
 | `--openrouter-key` | OpenRouter API key | `OPENROUTER_API_KEY` env |
@@ -88,8 +88,18 @@ python cli.py extract --input long_video.mp4 \
 | `--speaker-colors` | JSON mapping speaker IDs to hex colors | None |
 | `--orientation` | Output orientation: horizontal/vertical/square | horizontal |
 | `--skip-first-seconds` | Skip first N seconds of video | 0 |
-| `--sort-by-rating` | Sort clips by LLM rating | False |
-| `--separate-clips` | Save clips as separate files | False |
+| `--avoid-previous-clips` | Tell LLM to avoid previously found clips | False |
+| `--eliminate-previous-clips` | Programmatically filter out clips overlapping with history | False |
+| `--intro-audio` | Audio file played at start of each clip | None |
+| `--outro-audio` | Audio file played at end of each clip | None |
+| `--bg-audio` | Background audio file (single) | None |
+| `--bg-audio-paths` | Background audio files (sequential, JSON list) | None |
+| `--bg-volume` | Background audio volume (0.0-1.0) | 0.15 |
+| `--bg-loop` | Loop background audio if shorter than clip | False |
+| `--audio-mode` | Audio mode: overlap (mix-in) or extend (pad clip) | overlap |
+| `--audio-transition` | xfade transition for extend mode | slideleft |
+| `--min-speakers` | Minimum speakers for diarization | None (auto) |
+| `--max-speakers` | Maximum speakers for diarization | 5 |
 
 ## Output
 

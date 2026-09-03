@@ -6,6 +6,7 @@ from typing import List, Dict
 
 from config import (
     MAX_WORDS_PER_CAPTION,
+    MAX_CAPTION_DURATION,
     REMOVE_PUNCTUATION,
     SPEAKER_DOMINANCE_THRESHOLD,
     SHOW_SPEAKER_LABELS,
@@ -121,5 +122,16 @@ def get_caption_groups(
             queued_words = []
             group_start = None
             group_speaker = None
+
+    # --- Caption duration cap (fixes lingering captions from WhisperX end-timestamp overestimation) ---
+    # To disable: set MAX_CAPTION_DURATION = 0.0 in config.py
+    if MAX_CAPTION_DURATION > 0 and len(groups) > 1:
+        for i in range(len(groups)):
+            max_end = groups[i]["caption_start"] + MAX_CAPTION_DURATION
+            if i + 1 < len(groups):
+                max_end = min(max_end, groups[i + 1]["caption_start"])
+            min_end = groups[i]["caption_start"] + 0.5
+            capped_end = min(groups[i]["caption_end"], max_end)
+            groups[i]["caption_end"] = round(max(capped_end, min_end), 3)
 
     return groups
