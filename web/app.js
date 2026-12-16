@@ -268,29 +268,24 @@ async function loadOllama() {
     const status = $('#ollamaStatus');
     const select = $('#llm_model');
     let data;
-    try { data = await api('/ollama/models'); } catch (e) { data = { models: [], running: false, installed: false }; }
-    // ensure_ollama() spawns the server at launch — it can take a few seconds
-    // to bind, so poll briefly instead of showing "not running" right away
-    if (data.installed && !data.running) {
-        status.innerHTML = '<span class="status-warn">Ollama is starting…</span>';
-        for (let i = 0; i < 6 && !data.running; i++) {
-            await new Promise(r => setTimeout(r, 2000));
-            try { data = await api('/ollama/models'); } catch (e) {}
-        }
-    }
-    show('startOllama', data.installed && !data.running);
+    try { data = await api('/ollama/models'); } catch (e) { data = { models: [], running: false, installed: false, on_demand: false }; }
+    // Only show manual Start button if Ollama is installed & stopped AND no models were detected on disk
+    show('startOllama', data.installed && !data.running && !data.on_demand);
     select.innerHTML = '';
     if (!data.installed) {
         status.innerHTML = '<span class="status-warn">Ollama is not installed.</span> Install it from ollama.com, or use Cloud.';
         select.innerHTML = '<option value="">Not available</option>';
-    } else if (!data.running) {
-        status.innerHTML = '<span class="status-warn">Ollama is not running.</span>';
-        select.innerHTML = '<option value="">Not running</option>';
+    } else if (!data.models.length && !data.running) {
+        status.innerHTML = '<span class="status-warn">Ollama is idle.</span> Start it or run <code>ollama pull llama3.1:8b</code>.';
+        select.innerHTML = '<option value="">No models</option>';
     } else if (!data.models.length) {
         status.innerHTML = '<span class="status-warn">No models installed.</span> Run <code>ollama pull llama3.1:8b</code>';
         select.innerHTML = '<option value="">No models</option>';
     } else {
-        status.innerHTML = `<span class="status-ok">Ollama running</span> · ${data.models.length} model${data.models.length > 1 ? 's' : ''} installed`;
+        const countText = `${data.models.length} model${data.models.length > 1 ? 's' : ''} installed`;
+        status.innerHTML = data.running
+            ? `<span class="status-ok">Ollama running</span> · ${countText}`
+            : `<span class="status-ok">Ready</span> · ${countText} (starts automatically when needed)`;
         data.models.forEach(m => select.add(new Option(m, m)));
         const preferred = [state.savedLlmModel, 'llama3.1:8b'].find(m => data.models.includes(m));
         if (preferred) select.value = preferred;

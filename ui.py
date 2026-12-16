@@ -14,10 +14,30 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import urllib.request
 import json
 
 from flask import Flask, Response, jsonify, request, send_from_directory
+
+# Under pythonw.exe on Windows, prevent any subprocess (including third-party
+# libraries) from flashing or popping visible console windows.
+if os.name == 'nt' and os.path.basename(sys.executable).lower() == 'pythonw.exe':
+    _orig_popen_init = subprocess.Popen.__init__
+    _CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
+
+    def _silent_popen_init(self, *args, **kwargs):
+        flags = kwargs.get('creationflags', 0)
+        if not (flags & getattr(subprocess, 'CREATE_NEW_CONSOLE', 0x00000010)):
+            kwargs['creationflags'] = flags | _CREATE_NO_WINDOW
+        if kwargs.get('startupinfo') is None:
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = 0  # SW_HIDE
+            kwargs['startupinfo'] = si
+        return _orig_popen_init(self, *args, **kwargs)
+
+    subprocess.Popen.__init__ = _silent_popen_init
 
 if getattr(sys, 'frozen', False):
     APP_DIR = getattr(sys, '_MEIPASS', os.path.dirname(sys.executable))
@@ -31,6 +51,7 @@ app = Flask(__name__, static_folder=WEB_DIR, static_url_path='/static')
 job_lock = threading.Lock()
 current_job = None
 _active_process = None
+_ollama_process = None
 _ollama_started_by_us = False
 
 
@@ -221,7 +242,19 @@ def _run_job(params: dict, job: dict) -> None:
     """Run cli.py in a subprocess and stream lines to the job queue."""
     global _active_process
     q = job['queue']
+    needs_ollama = (params.get('mode') == 'extract' and not params.get('use_openrouter'))
+    started_ollama_here = False
     try:
+        if needs_ollama and _ollama_models_live() is None:
+            q.put('Starting Ollama on demand...')
+            if ensure_ollama(wait_seconds=15):
+                started_ollama_here = _ollama_started_by_us
+                q.put('Ollama is ready.')
+            else:
+                q.put('ERROR: Could not start Ollama. Check that Ollama is installed.')
+                q.put('DONE exit=-1')
+                return
+
         if getattr(sys, 'frozen', False):
             _run_in_process(params, q)
             return
@@ -251,6 +284,8 @@ def _run_job(params: dict, job: dict) -> None:
         q.put('DONE exit=-1')
     finally:
         _active_process = None
+        if started_ollama_here:
+            _stop_owned_ollama()
 
 
 def _kill_process_tree(process) -> None:
@@ -333,34 +368,103 @@ def _ollama_exe():
     return default if os.path.exists(default) else None
 
 
-def _ollama_models():
-    """Return the list of installed models, or None if Ollama isn't reachable."""
+def _ollama_models_live():
+    """Return installed models from a running Ollama server, or None if not running."""
     try:
-        with urllib.request.urlopen(OLLAMA_URL + '/api/tags', timeout=3) as resp:
+        with urllib.request.urlopen(OLLAMA_URL + '/api/tags', timeout=1.5) as resp:
             data = json.loads(resp.read())
         return [m['name'] for m in data.get('models', [])]
     except Exception:
         return None
 
 
-def ensure_ollama() -> bool:
-    """Start `ollama serve` in the background if it is installed but not running."""
-    global _ollama_started_by_us
-    if _ollama_models() is not None:
+def _ollama_models_from_disk() -> list:
+    """Read installed Ollama models directly from its manifests folder without starting the server."""
+    models_root = os.environ.get('OLLAMA_MODELS') or os.path.join(os.path.expanduser('~'), '.ollama', 'models')
+    manifests_dir = os.path.join(models_root, 'manifests')
+    if not os.path.isdir(manifests_dir):
+        return []
+    found = []
+    for root, _, files in os.walk(manifests_dir):
+        for tag in files:
+            rel = os.path.relpath(os.path.join(root, tag), manifests_dir)
+            parts = rel.replace('\\', '/').split('/')
+            if len(parts) == 4:
+                registry, namespace, model, mtag = parts
+                if registry == 'registry.ollama.ai' and namespace == 'library':
+                    found.append(f'{model}:{mtag}')
+                elif registry == 'registry.ollama.ai':
+                    found.append(f'{namespace}/{model}:{mtag}')
+                else:
+                    found.append(f'{registry}/{namespace}/{model}:{mtag}')
+    return sorted(set(found))
+
+
+def _ollama_models():
+    """Backwards-compatible helper returning live Ollama models or None."""
+    return _ollama_models_live()
+
+
+def ensure_ollama(wait_seconds: float = 0) -> bool:
+    """Start `ollama serve` silently (no console window) if installed and not running."""
+    global _ollama_started_by_us, _ollama_process
+    if _ollama_models_live() is not None:
         return True
     exe = _ollama_exe()
     if not exe:
         return False
     try:
-        flags = 0x00000008 if os.name == 'nt' else 0  # DETACHED_PROCESS
-        subprocess.Popen([exe, 'serve'], stdin=subprocess.DEVNULL,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         creationflags=flags)
+        kwargs = dict(
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if os.name == 'nt':
+            # Use CREATE_NO_WINDOW (not DETACHED_PROCESS) so Ollama and its child
+            # LLM runner processes never pop open visible terminal windows.
+            kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = 0
+            kwargs['startupinfo'] = si
+        _ollama_process = subprocess.Popen([exe, 'serve'], **kwargs)
         _ollama_started_by_us = True
+        if wait_seconds > 0:
+            deadline = time.time() + wait_seconds
+            while time.time() < deadline:
+                if _ollama_models_live() is not None:
+                    return True
+                if _ollama_process.poll() is not None:
+                    return False
+                time.sleep(0.35)
+            return _ollama_models_live() is not None
         return True
     except Exception as e:
         logging.warning(f'Could not auto-start Ollama: {e}')
         return False
+
+
+def _stop_owned_ollama() -> None:
+    """Stop the Ollama server and its runners if Cliptioner started it."""
+    global _ollama_started_by_us, _ollama_process
+    if not _ollama_started_by_us:
+        return
+    try:
+        with urllib.request.urlopen(OLLAMA_URL + '/api/ps', timeout=1.5) as r:
+            models = [m['name'] for m in json.load(r).get('models', [])]
+        exe = _ollama_exe()
+        if exe:
+            for name in models:
+                subprocess.run([exe, 'stop', name], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=5, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    except Exception:
+        pass
+    proc = _ollama_process
+    _ollama_process = None
+    _ollama_started_by_us = False
+    if proc is not None and proc.poll() is None:
+        _kill_process_tree(proc)
 
 
 def _gpu_name():
@@ -448,8 +552,12 @@ def pick(kind):
 
 @app.route('/ollama/models')
 def ollama_models():
-    models = _ollama_models()
-    return jsonify({'models': models or [], 'running': models is not None, 'installed': _ollama_exe() is not None})
+    live = _ollama_models_live()
+    installed = _ollama_exe() is not None
+    if live is not None:
+        return jsonify({'models': live, 'running': True, 'installed': installed, 'on_demand': False})
+    disk_models = _ollama_models_from_disk() if installed else []
+    return jsonify({'models': disk_models, 'running': False, 'installed': installed, 'on_demand': installed and bool(disk_models)})
 
 
 @app.route('/ollama/start', methods=['POST'])
@@ -617,23 +725,7 @@ def events():
 
 def _on_closing():
     _kill_process_tree(_active_process)
-    if os.name == 'nt':
-        # Unload any models so they don't keep hogging VRAM/RAM after exit
-        try:
-            with urllib.request.urlopen(OLLAMA_URL + '/api/ps', timeout=2) as r:
-                models = [m['name'] for m in json.load(r).get('models', [])]
-            exe = _ollama_exe()
-            if exe:
-                for name in models:
-                    subprocess.run([exe, 'stop', name], stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                   creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-        except Exception:
-            pass
-        if _ollama_started_by_us:
-            subprocess.run(['taskkill', '/F', '/IM', 'ollama.exe'],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    _stop_owned_ollama()
 
 
 def _set_window_icon():
@@ -680,7 +772,6 @@ def _set_window_icon():
 
 if __name__ == '__main__':
     import atexit
-    import time
     import webview
 
     if os.name == 'nt':
@@ -690,9 +781,10 @@ if __name__ == '__main__':
         except Exception:
             pass
 
-    ensure_ollama()
+    # Ollama is started on demand when a local AI job begins (and stopped when
+    # it finishes) so opening Cliptioner spawns zero background daemons or windows.
     threading.Thread(target=lambda: app.run(host='127.0.0.1', port=5000, debug=False, threaded=True), daemon=True).start()
-    time.sleep(1)
+    time.sleep(0.5)
     atexit.register(_on_closing)
 
     webview.create_window('Cliptioner', 'http://127.0.0.1:5000', width=1280, height=860, min_size=(960, 640))

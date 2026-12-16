@@ -8,8 +8,29 @@ Commands:
 import json
 import logging
 import os
+import subprocess
+import sys
 import time
 from typing import Optional
+
+# Under pythonw.exe on Windows, ensure third-party libraries (e.g. whisperx.load_audio)
+# never pop open visible console windows when spawning ffmpeg or helper processes.
+if os.name == 'nt' and os.path.basename(sys.executable).lower() == 'pythonw.exe':
+    _orig_popen_init = subprocess.Popen.__init__
+    _CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
+
+    def _silent_popen_init(self, *args, **kwargs):
+        flags = kwargs.get('creationflags', 0)
+        if not (flags & getattr(subprocess, 'CREATE_NEW_CONSOLE', 0x00000010)):
+            kwargs['creationflags'] = flags | _CREATE_NO_WINDOW
+        if kwargs.get('startupinfo') is None:
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = 0  # SW_HIDE
+            kwargs['startupinfo'] = si
+        return _orig_popen_init(self, *args, **kwargs)
+
+    subprocess.Popen.__init__ = _silent_popen_init
 
 import typer
 

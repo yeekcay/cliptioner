@@ -71,6 +71,7 @@ internal static class Launcher
             Arguments = "ui.py",
             WorkingDirectory = appDir,
             UseShellExecute = false,
+            CreateNoWindow = true,
         };
 
         string ffmpegBin = Path.Combine(appDir, "ffmpeg", "bin");

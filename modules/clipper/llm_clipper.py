@@ -222,7 +222,7 @@ class LLMClipExtractor:
         secs = int(seconds % 60)
         return f"{mins:02d}:{secs:02d}"
     
-    def analyze_transcript(self, transcript: str, custom_prompt: str = None, avoid_clips: List[Dict] = None, max_clips: int = None) -> List[Dict]:
+    def analyze_transcript(self, transcript: str, custom_prompt: str = None, avoid_clips: List[Dict] = None, max_clips: int = None, keep_alive=None) -> List[Dict]:
         """
         Use LLM to analyze transcript and identify interesting clips.
         
@@ -356,7 +356,7 @@ NO explanations, NO markdown, JUST the JSON array."""
                     num_ctx = getattr(_cfg, 'LLM_NUM_CTX', 16384)
                 except ImportError:
                     num_ctx = 16384
-                response = ollama.chat(
+                chat_kwargs = dict(
                     model=self.model,
                     messages=[
                         {'role': 'system', 'content': system_prompt},
@@ -364,6 +364,9 @@ NO explanations, NO markdown, JUST the JSON array."""
                     ],
                     options={'num_ctx': num_ctx},
                 )
+                if keep_alive is not None:
+                    chat_kwargs['keep_alive'] = keep_alive
+                response = ollama.chat(**chat_kwargs)
                 content = response['message']['content']
             
             logging.info(f"LLM Response received ({len(content)} chars)")
@@ -845,11 +848,14 @@ NO explanations, NO markdown, JUST the JSON array."""
         
         logging.info(f"Splitting transcript into {num_chunks} chunks of ~{chunk_duration/60:.0f} minutes each")
         
-        # Split transcript into chunks
+        # Split transcript into chunks (skip tiny trailing tails shorter than min_clip_duration)
         chunks = []
         for i in range(num_chunks):
             chunk_start = i * chunk_duration
             chunk_end = min((i + 1) * chunk_duration, video_duration)
+            if i > 0 and (chunk_end - chunk_start) < self.min_clip_duration:
+                logging.info(f"Skipping trailing chunk {i+1} ({chunk_end - chunk_start:.1f}s < min clip duration {self.min_clip_duration}s)")
+                continue
             
             # Extract segments for this chunk
             chunk_segments = []
@@ -880,14 +886,18 @@ NO explanations, NO markdown, JUST the JSON array."""
         
         logging.info(f"Requesting ~{clips_per_chunk} clips per chunk (total target: {self.max_clips})")
         
-        def _analyze_one(chunk):
+        def _analyze_one(chunk, is_last: bool = False):
             logging.info(f"Analyzing chunk {chunk['index']+1}/{len(chunks)} ({chunk['start']/60:.1f}-{chunk['end']/60:.1f} min)...")
             chunk_prev_clips = [
                 pc for pc in previous_clips
                 if pc['start'] < chunk['end'] and pc['end'] > chunk['start']
             ] if previous_clips else []
+            # Unload local Ollama model from VRAM immediately after the final chunk
+            # so GPU memory is freed before FFmpeg NVENC rendering starts.
+            keep_alive = 0 if (is_last and not self.use_openrouter) else None
             chunk_clips = self.analyze_transcript(
-                chunk['transcript'], custom_prompt, chunk_prev_clips, max_clips=clips_per_chunk
+                chunk['transcript'], custom_prompt, chunk_prev_clips,
+                max_clips=clips_per_chunk, keep_alive=keep_alive,
             )
             if chunk_clips:
                 # LLM sees absolute timestamps in the transcript (segments are filtered
@@ -908,8 +918,8 @@ NO explanations, NO markdown, JUST the JSON array."""
                         all_clips.extend(chunk_clips)
         else:
             # Local Ollama stays sequential to avoid GPU VRAM contention
-            for chunk in chunks:
-                chunk_clips = _analyze_one(chunk)
+            for idx_c, chunk in enumerate(chunks):
+                chunk_clips = _analyze_one(chunk, is_last=(idx_c == len(chunks) - 1))
                 if chunk_clips:
                     all_clips.extend(chunk_clips)
         
