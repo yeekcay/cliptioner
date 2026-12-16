@@ -484,11 +484,33 @@ def ui_settings():
         return jsonify({})
 
 
+def _diarization_model_cached() -> bool:
+    """Return True if pyannote/speaker-diarization-community-1 is already in the local HF cache."""
+    hub_candidates = []
+    if os.environ.get('HUGGINGFACE_HUB_CACHE'):
+        hub_candidates.append(os.environ['HUGGINGFACE_HUB_CACHE'])
+    if os.environ.get('HF_HOME'):
+        hub_candidates.append(os.path.join(os.environ['HF_HOME'], 'hub'))
+    hub_candidates.append(os.path.join(os.path.expanduser('~'), '.cache', 'huggingface', 'hub'))
+    for hub in hub_candidates:
+        repo_dir = os.path.join(hub, 'models--pyannote--speaker-diarization-community-1')
+        for sub in ('materialized', 'snapshots'):
+            parent = os.path.join(repo_dir, sub)
+            if os.path.isdir(parent):
+                for entry in os.listdir(parent):
+                    cfg = os.path.join(parent, entry, 'config.yaml')
+                    if os.path.islink(cfg) or os.path.exists(cfg):
+                        return True
+    return False
+
+
 @app.route('/keys', methods=['GET'])
 def get_keys():
-    """Report which keys are saved. The secret values are never sent to the page."""
+    """Report which keys are saved and whether the diarization model is cached locally."""
     env = _read_env()
-    return jsonify({f'{name}_set': bool(env.get(key)) for name, key in ENV_KEYS.items()})
+    data = {f'{name}_set': bool(env.get(key)) for name, key in ENV_KEYS.items()}
+    data['diarization_cached'] = _diarization_model_cached()
+    return jsonify(data)
 
 
 @app.route('/keys', methods=['POST'])

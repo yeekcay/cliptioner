@@ -170,11 +170,11 @@ function refreshUI() {
         ? '<span class="status-ok">API key saved</span>'
         : '<span class="status-warn">No API key — add one in </span><a class="link" data-goto="settings">Settings</a>';
 
-    // Speakers (needs a Hugging Face token)
-    const hf = state.keys.hf_token_set;
-    show('hfNotice', !hf);
-    setRowDisabled('diarizeRow', !hf);
-    if (!hf) $('#diarize').checked = false;
+    // Speakers (needs a Hugging Face token unless the model is already cached locally)
+    const canDiarize = !!(state.keys.hf_token_set || state.keys.diarization_cached);
+    show('hfNotice', !canDiarize);
+    setRowDisabled('diarizeRow', !canDiarize);
+    if (!canDiarize) $('#diarize').checked = false;
     const diar = checked('diarize');
     show('speakerCountRow', diar);
     show('speakerColorsRow', diar && !checked('single_color'));
@@ -304,7 +304,9 @@ $('#llm_model').addEventListener('change', () => { state.savedLlmModel = $('#llm
 /* ---------------- Keys & system ---------------- */
 async function loadKeys() {
     state.keys = await api('/keys');
-    $('#hfState').innerHTML = state.keys.hf_token_set ? '· <span class="status-ok">saved</span>' : '· not set';
+    $('#hfState').innerHTML = state.keys.hf_token_set
+        ? '· <span class="status-ok">saved</span>'
+        : (state.keys.diarization_cached ? '· <span class="status-ok">model cached (offline ready)</span>' : '· not set');
     $('#orState').innerHTML = state.keys.openrouter_key_set ? '· <span class="status-ok">saved</span>' : '· not set';
     $('#removeHf').disabled = !state.keys.hf_token_set;
     $('#removeOr').disabled = !state.keys.openrouter_key_set;

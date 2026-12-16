@@ -62,6 +62,83 @@ from config import (
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
+def _materialize_hf_snapshot(snapshot_dir: str) -> str:
+    """Hardlink (or copy) a Hugging Face snapshot into a symlink-free directory.
+
+    On Windows, huggingface_hub recreates snapshot symlinks on download/check and
+    Windows can refuse to traverse fresh symlinks (WinError 448 / Errno 22).
+    Reading link strings via os.readlink() avoids traversing the symlink and
+    hardlinking the underlying blob takes no extra disk space.
+    """
+    stable = os.path.join(
+        os.path.dirname(os.path.dirname(snapshot_dir)),
+        'materialized',
+        os.path.basename(snapshot_dir),
+    )
+    for root, _, files in os.walk(snapshot_dir):
+        rel = os.path.relpath(root, snapshot_dir)
+        dst_dir = os.path.join(stable, rel) if rel != '.' else stable
+        os.makedirs(dst_dir, exist_ok=True)
+        for fname in files:
+            src = os.path.join(root, fname)
+            if os.path.islink(src):
+                src = os.path.normpath(os.path.join(root, os.readlink(src)))
+            dst = os.path.join(dst_dir, fname)
+            if not os.path.exists(dst):
+                try:
+                    os.link(src, dst)
+                except OSError:
+                    shutil.copy2(src, dst)
+    return stable
+
+
+def find_cached_diarization_dir(repo_id: str = "pyannote/speaker-diarization-community-1"):
+    """Return a local materialized pyannote model dir if already cached, else None."""
+    hub_candidates = []
+    if os.environ.get('HUGGINGFACE_HUB_CACHE'):
+        hub_candidates.append(os.environ['HUGGINGFACE_HUB_CACHE'])
+    if os.environ.get('HF_HOME'):
+        hub_candidates.append(os.path.join(os.environ['HF_HOME'], 'hub'))
+    hub_candidates.append(os.path.join(os.path.expanduser('~'), '.cache', 'huggingface', 'hub'))
+
+    repo_folder = 'models--' + repo_id.replace('/', '--')
+    seen = set()
+    for hub in hub_candidates:
+        hub = os.path.normpath(hub)
+        if hub in seen:
+            continue
+        seen.add(hub)
+        repo_dir = os.path.join(hub, repo_folder)
+        if not os.path.isdir(repo_dir):
+            continue
+
+        # 1. Prefer an already-materialized snapshot with config.yaml
+        mat_root = os.path.join(repo_dir, 'materialized')
+        if os.path.isdir(mat_root):
+            for entry in sorted(os.listdir(mat_root), reverse=True):
+                cand = os.path.join(mat_root, entry)
+                if os.path.isfile(os.path.join(cand, 'config.yaml')):
+                    return cand
+
+        # 2. Materialize an existing HF snapshot without requiring network/token
+        snap_root = os.path.join(repo_dir, 'snapshots')
+        if os.path.isdir(snap_root):
+            for entry in sorted(os.listdir(snap_root), reverse=True):
+                snap = os.path.join(snap_root, entry)
+                cfg_entry = os.path.join(snap, 'config.yaml')
+                if os.path.isdir(snap) and (os.path.islink(cfg_entry) or os.path.exists(cfg_entry)):
+                    try:
+                        return _materialize_hf_snapshot(snap)
+                    except Exception as err:
+                        logging.warning(f'Could not materialize cached pyannote snapshot: {err}')
+    return None
+
+
+def _can_diarize() -> bool:
+    """True when diarization is enabled and either a token or local cached model is available."""
+    return bool(config.ENABLE_DIARIZATION and (config.HUGGINGFACE_TOKEN or find_cached_diarization_dir()))
+
+
 # Helper Functions
 def detect_device():
     """Detect if CUDA GPU is available, otherwise use CPU."""
@@ -305,8 +382,7 @@ class VideoCreation:
             # just Stage 3 diarization and update the cache instead of
             # re-transcribing Stages 1 & 2.
             needs_diar = (
-                config.ENABLE_DIARIZATION
-                and config.HUGGINGFACE_TOKEN
+                _can_diarize()
                 and self.video_path
                 and (self._needs_diarization or not any(w.get('speaker') for w in transcription))
             )
@@ -461,7 +537,7 @@ class VideoCreation:
                         cached_max = data.get('max_speakers')
                         current_min = getattr(config, 'MIN_SPEAKERS', None)
                         current_max = getattr(config, 'MAX_SPEAKERS', None)
-                        if config.ENABLE_DIARIZATION and config.HUGGINGFACE_TOKEN:
+                        if _can_diarize():
                             if cached_min != current_min or cached_max != current_max:
                                 logging.info(
                                     f"Cache speaker count changed (was min={cached_min}/max={cached_max}, "
@@ -533,11 +609,25 @@ class VideoCreation:
             except Exception:
                 logging.info("Loading pyannote pipeline on CPU (torch import failed)...")
 
+            # Resolve pyannote model to a symlink-free materialized directory so
+            # Windows never fails with Errno 22 / WinError 448 on HF symlinks,
+            # and reuse an already-cached local model offline without a token.
+            pyannote_repo = "pyannote/speaker-diarization-community-1"
+            pipeline_ref = find_cached_diarization_dir(pyannote_repo)
+            if pipeline_ref:
+                logging.info(f"Using cached pyannote model: {pipeline_ref}")
+            else:
+                try:
+                    from huggingface_hub import snapshot_download
+                    snap_dir = snapshot_download(pyannote_repo, token=config.HUGGINGFACE_TOKEN)
+                    pipeline_ref = _materialize_hf_snapshot(snap_dir)
+                except Exception as dl_err:
+                    logging.warning(f"Could not pre-materialize pyannote model ({dl_err}); loading by repo ID")
+                    pipeline_ref = pyannote_repo
+
+            load_kwargs = {} if os.path.isdir(pipeline_ref) else {"token": config.HUGGINGFACE_TOKEN}
             try:
-                pipeline = PyannotePipeline.from_pretrained(
-                    "pyannote/speaker-diarization-community-1",
-                    token=config.HUGGINGFACE_TOKEN,
-                )
+                pipeline = PyannotePipeline.from_pretrained(pipeline_ref, **load_kwargs)
                 if pipeline is None:
                     raise RuntimeError(
                         "Pipeline.from_pretrained returned None. The model is gated — "
@@ -550,10 +640,7 @@ class VideoCreation:
                 if diarize_device == "cuda":
                     logging.warning(f"GPU diarization failed ({gpu_err}), falling back to CPU...")
                     torch.cuda.empty_cache()
-                    pipeline = PyannotePipeline.from_pretrained(
-                        "pyannote/speaker-diarization-community-1",
-                        token=config.HUGGINGFACE_TOKEN,
-                    )
+                    pipeline = PyannotePipeline.from_pretrained(pipeline_ref, **load_kwargs)
                     if pipeline is None:
                         raise RuntimeError(
                             "Pipeline.from_pretrained returned None. The model is gated — "
@@ -685,20 +772,7 @@ class VideoCreation:
                 try:
                     from faster_whisper import download_model
                     model_dir = download_model(whisper_model)
-                    stable = os.path.join(os.path.dirname(os.path.dirname(model_dir)),
-                                          'materialized', os.path.basename(model_dir))
-                    os.makedirs(stable, exist_ok=True)
-                    for fname in os.listdir(model_dir):
-                        src = os.path.join(model_dir, fname)
-                        if os.path.islink(src):
-                            src = os.path.normpath(os.path.join(model_dir, os.readlink(src)))
-                        dst = os.path.join(stable, fname)
-                        if not os.path.exists(dst):
-                            try:
-                                os.link(src, dst)  # hardlink: instant, no extra space
-                            except OSError:
-                                shutil.copy2(src, dst)
-                    model_ref = stable
+                    model_ref = _materialize_hf_snapshot(model_dir)
                 except Exception as dl_err:
                     logging.warning(f'Could not pre-resolve model path ({dl_err}); loading by name')
             model = whisperx.load_model(
@@ -757,7 +831,7 @@ class VideoCreation:
             speaker_segments = None
             diarization_success = False  # Track if diarization completed successfully
 
-            if config.ENABLE_DIARIZATION and config.HUGGINGFACE_TOKEN:
+            if _can_diarize():
                 speaker_segments = self._run_diarization(audio_data)
                 if speaker_segments is not None:
                     result = assign_word_speakers(speaker_segments, result, fill_nearest=True)
