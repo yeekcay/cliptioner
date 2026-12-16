@@ -17,6 +17,15 @@ internal static class Launcher
     private static int Main()
     {
         string appDir = AppDomain.CurrentDomain.BaseDirectory;
+        if (!File.Exists(Path.Combine(appDir, "ui.py")))
+        {
+            MessageBox(IntPtr.Zero,
+                "Cliptioner.exe is the app launcher and must be run from an installed Cliptioner folder.\n\n" +
+                "To install Cliptioner, run installer_output\\Cliptioner_Setup_*.exe.\n" +
+                "To run from source, use start.bat or 'python ui.py' in the project root.",
+                "Cliptioner", 0x30);
+            return 1;
+        }
         string pythonw = Path.Combine(appDir, "venv", "Scripts", "pythonw.exe");
         // setup.ps1 writes this marker only after every step succeeds, so a
         // half-finished install triggers setup again instead of a silent fail.

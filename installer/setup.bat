@@ -1,7 +1,13 @@
 @echo off
 title Cliptioner Setup
+if not exist "%~dp0installer\setup.ps1" (
+    echo ERROR: "%~dp0installer\setup.ps1" not found.
+    echo Run setup.bat from the installed Cliptioner folder, not the source installer subfolder.
+    pause
+    exit /b 1
+)
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0installer\setup.ps1"
-if errorlevel 1 (
+if %errorlevel% neq 0 (
     echo.
     echo Setup failed. Scroll up to see the error.
     pause
