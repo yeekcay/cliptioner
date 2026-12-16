@@ -487,6 +487,16 @@ def _build_audio_filter(
 
     resolved_bg_paths = _resolve_bg_paths(bg_path, bg_paths)
 
+    # Guard against accidentally assigning the same music track as both bg_audio
+    # and intro/outro (which causes volume to jump from bg_volume to 100%).
+    bg_norm = {os.path.normcase(os.path.abspath(p)) for p in resolved_bg_paths}
+    if intro_path and os.path.exists(intro_path) and os.path.normcase(os.path.abspath(intro_path)) in bg_norm:
+        logging.warning('Intro audio is the same file as background music — skipping duplicate intro so volume stays consistent.')
+        intro_path = None
+    if outro_path and os.path.exists(outro_path) and os.path.normcase(os.path.abspath(outro_path)) in bg_norm:
+        logging.warning('Outro audio is the same file as background music — skipping duplicate outro so volume stays consistent.')
+        outro_path = None
+
     if not intro_path and not outro_path and not resolved_bg_paths:
         return None, [], []
 
@@ -509,6 +519,11 @@ def _build_audio_filter(
                 intro_dur = _get_audio_duration(ffprobe, intro_path)
             if outro_path and os.path.exists(outro_path):
                 outro_dur = _get_audio_duration(ffprobe, outro_path)
+                if outro_dur > 15.0 and outro_dur >= duration * 0.5:
+                    logging.warning(
+                        f'Outro audio is {outro_dur:.1f}s long (plays at 100% volume). '
+                        'Use Background music for full tracks and Outro sound only for short SFX.'
+                    )
         except Exception as e:
             logging.warning(f'Could not get audio durations via ffprobe: {e}')
 
@@ -524,9 +539,14 @@ def _build_audio_filter(
         extra_inputs.extend(_bg_input_args(resolved_bg_paths, bg_loop, temp_files))
         bg_delay_ms = int(intro_dur * 1000)
         bg_play_duration = max(0.1, duration - outro_dur - intro_dur)
+        fade_part = (
+            f',afade=t=out:st={max(0.0, bg_play_duration - 0.35):.3f}:d=0.35'
+            if bg_play_duration > 1.0
+            else ''
+        )
         filter_parts.append(
             f'[{input_idx}:a]aformat=fltp:44100,asetpts=PTS-STARTPTS,volume={bg_volume},'
-            f'atrim=duration={bg_play_duration:.3f},adelay=delays={bg_delay_ms}:all=1,asetpts=N/SR/TB[bg_d]'
+            f'atrim=duration={bg_play_duration:.3f}{fade_part},adelay=delays={bg_delay_ms}:all=1,asetpts=N/SR/TB[bg_d]'
         )
         mix_inputs.append('[bg_d]')
         input_idx += 1

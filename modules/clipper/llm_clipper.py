@@ -496,16 +496,19 @@ NO explanations, NO markdown, JUST the JSON array."""
 
     @staticmethod
     def _collect_word_boundaries(transcription: List[Dict]) -> Dict[str, List[float]]:
-        """Derive natural phrase-start and sentence/pause-end boundaries from word timestamps.
+        """Derive natural sentence-start and sentence/pause-end boundaries from word timestamps.
 
-        WhisperX word-level entries don't mark sentence segments explicitly, so we
-        identify phrase openers (first word of a new phrase that continues immediately
-        into the next word) and keep them out of end-snap candidates.
+        Separates true sentence boundaries (. ? ! or long silence) from brief
+        mid-sentence pauses (>= 0.3s) so clips don't cut after a short breath
+        like "We should [CUT]" or start mid-sentence. Also computes a small
+        pre-roll lead-in on starts and audio tail on ends so words aren't clipped.
         """
-        phrase_starts = []
+        sentence_starts = []
+        pause_starts = []
         all_starts = []
-        strong_ends = []
+        sentence_ends = []
         clause_ends = []
+        pause_ends = []
         fallback_ends = []
         phrase_openers = []
 
@@ -514,34 +517,47 @@ NO explanations, NO markdown, JUST the JSON array."""
             w_start, w_end = word['timestamp']
             text = word.get('text', '').strip()
             speaker = word.get('speaker')
-            all_starts.append(w_start)
 
-            # Check whether this word opens a new phrase/sentence
+            # Pre-roll lead-in (~100ms before word start, strictly after previous word)
+            # so FFmpeg never clips the opening consonant (also offsets CAPTION_START_OFFSET).
             if i == 0:
-                starts_new_phrase = True
+                safe_start = max(0.0, w_start - 0.10)
+                gap_before = 999.0
+                prev_ended_sentence = True
+                speaker_changed_before = False
             else:
                 prev = transcription[i - 1]
                 prev_end = prev['timestamp'][1]
                 prev_text = prev.get('text', '').strip()
                 prev_speaker = prev.get('speaker')
                 gap_before = w_start - prev_end
+                prev_ended_sentence = prev_text.endswith(('.', '?', '!'))
                 speaker_changed_before = bool(prev_speaker and speaker and prev_speaker != speaker)
-                starts_new_phrase = (
-                    gap_before >= 0.3
-                    or prev_text.endswith(('.', '?', '!'))
-                    or (speaker_changed_before and gap_before >= 0.15)
+                safe_start = (
+                    max(0.0, max(w_start - 0.10, (prev_end + w_start) * 0.5))
+                    if w_start > prev_end
+                    else w_start
                 )
 
-            if starts_new_phrase:
-                phrase_starts.append(w_start)
+            all_starts.append(safe_start)
+
+            is_sentence_start = (
+                i == 0
+                or prev_ended_sentence
+                or gap_before >= 1.0
+                or (speaker_changed_before and gap_before >= 0.3)
+            )
+            if is_sentence_start:
+                sentence_starts.append(safe_start)
+            elif gap_before >= 0.3 or (speaker_changed_before and gap_before >= 0.15):
+                pause_starts.append(safe_start)
 
             # Check how this word transitions to the next word
             is_last = (i + 1 == n)
             ends_sentence = text.endswith(('.', '?', '!'))
             ends_clause = text.endswith((',', ';', ':'))
             if is_last:
-                next_start = None
-                gap_after = 0.0
+                gap_after = 999.0
                 speaker_changed_after = False
                 safe_end = w_end
             else:
@@ -552,33 +568,39 @@ NO explanations, NO markdown, JUST the JSON array."""
                 speaker_changed_after = bool(next_speaker and speaker and next_speaker != speaker)
                 # Add a small 100ms audio tail so the last syllable isn't clipped abruptly,
                 # while staying strictly before the next word starts.
-                safe_end = min(w_end + 0.1, (w_end + next_start) * 0.5) if next_start > w_end else w_end
+                safe_end = min(w_end + 0.10, (w_end + next_start) * 0.5) if next_start > w_end else w_end
 
-            # A phrase opener starts a new phrase after a boundary and flows directly
-            # into the following word — snapping clip end here leaves a single hanging word.
-            continues_phrase = (
-                not is_last
+            # A phrase opener starts a new sentence after a boundary without finishing it;
+            # never snap a clip end here (prevents ending on "...today. You [CUT]").
+            opens_unfinished_sentence = (
+                i > 0
+                and is_sentence_start
+                and not is_last
                 and not ends_sentence
                 and not ends_clause
-                and gap_after < 0.3
+                and gap_after < 1.2
                 and not speaker_changed_after
             )
-            if i > 0 and starts_new_phrase and continues_phrase:
+            if opens_unfinished_sentence:
                 phrase_openers.append(w_start)
                 continue
 
-            if is_last or ends_sentence or gap_after >= 0.3 or (speaker_changed_after and gap_after >= 0.1):
-                strong_ends.append(safe_end)
+            if is_last or ends_sentence or gap_after >= 1.2 or (speaker_changed_after and gap_after >= 0.4):
+                sentence_ends.append(safe_end)
             elif ends_clause:
                 clause_ends.append(safe_end)
+            elif gap_after >= 0.3 or (speaker_changed_after and gap_after >= 0.15):
+                pause_ends.append(safe_end)
             else:
                 fallback_ends.append(safe_end)
 
         return {
-            'phrase_starts': sorted(phrase_starts),
+            'sentence_starts': sorted(sentence_starts),
+            'pause_starts': sorted(pause_starts),
             'all_starts': sorted(all_starts),
-            'strong_ends': sorted(strong_ends),
+            'sentence_ends': sorted(sentence_ends),
             'clause_ends': sorted(clause_ends),
+            'pause_ends': sorted(pause_ends),
             'fallback_ends': sorted(fallback_ends),
             'phrase_openers': sorted(phrase_openers),
         }
@@ -586,35 +608,39 @@ NO explanations, NO markdown, JUST the JSON array."""
     def _snap_to_segment_boundary(self, clips: List[Dict], transcription: List[Dict],
                                    max_duration: float, min_duration: float,
                                    skip_first_seconds: float = 0) -> List[Dict]:
-        """Snap clip start/end times to nearest natural transcription boundaries.
-        
-        For each clip, adjusts start to the nearest phrase/segment start and end to
-        the nearest sentence/pause end, ensuring clips begin and end at natural breaks.
-        Respects max_duration and min_duration constraints.
+        """Snap clip start/end times to nearest natural sentence boundaries.
+
+        Prioritizes true sentence starts/ends (. ? ! or long silence) over brief
+        mid-sentence pauses so clips begin cleanly at sentence starts and end on
+        complete thoughts without cutting mid-word or on a hanging opener word.
         """
         if not transcription or not clips:
             return clips
-        
+
         is_word_level = 'timestamp' in transcription[0]
         if is_word_level:
             bounds = self._collect_word_boundaries(transcription)
-            seg_starts = bounds['phrase_starts'] or bounds['all_starts']
+            sentence_starts = bounds['sentence_starts']
+            pause_starts = bounds['pause_starts']
             all_starts = bounds['all_starts']
-            strong_ends = bounds['strong_ends']
+            sentence_ends = bounds['sentence_ends']
             clause_ends = bounds['clause_ends']
+            pause_ends = bounds['pause_ends']
             fallback_ends = bounds['fallback_ends']
             phrase_openers = bounds['phrase_openers']
-            all_ends = sorted(strong_ends + clause_ends + fallback_ends)
+            all_ends = sorted(sentence_ends + clause_ends + pause_ends + fallback_ends)
         else:
-            seg_starts = sorted(seg.get('start', 0) for seg in transcription)
-            all_starts = seg_starts
-            strong_ends = sorted(seg.get('end', seg.get('start', 0)) for seg in transcription)
+            sentence_starts = sorted(seg.get('start', 0) for seg in transcription)
+            pause_starts = []
+            all_starts = sentence_starts
+            sentence_ends = sorted(seg.get('end', seg.get('start', 0)) for seg in transcription)
             clause_ends = []
+            pause_ends = []
             fallback_ends = []
             phrase_openers = []
-            all_ends = strong_ends
+            all_ends = sentence_ends
 
-        if not seg_starts or not all_ends:
+        if not all_starts or not all_ends:
             return clips
 
         snapped_clips = []
@@ -622,10 +648,18 @@ NO explanations, NO markdown, JUST the JSON array."""
             orig_start = clip['start']
             orig_end = clip['end']
 
-            # Snap start to nearest phrase/segment start (within 5s tolerance)
-            new_start = self._nearest_boundary(seg_starts, orig_start, 5.0, min_val=skip_first_seconds)
-            if new_start is None and is_word_level:
-                new_start = self._nearest_boundary(all_starts, orig_start, 5.0, min_val=skip_first_seconds)
+            # Snap start: strongly prefer true sentence starts before brief pauses
+            new_start = None
+            for pool, tol in (
+                (sentence_starts, 5.0),
+                (sentence_starts, 8.0),
+                (pause_starts, 5.0),
+                (all_starts, 5.0),
+            ):
+                cand = self._nearest_boundary(pool, orig_start, tol, min_val=skip_first_seconds)
+                if cand is not None:
+                    new_start = cand
+                    break
             if new_start is None:
                 new_start = orig_start
 
@@ -634,47 +668,56 @@ NO explanations, NO markdown, JUST the JSON array."""
             new_end = None
 
             if is_word_level:
-                # If already snapped to a sentence/clause boundary, keep it; otherwise check
-                # if orig_end is the floored [MM:SS] start of a new multi-word phrase (the LLM
-                # read the next line's start timestamp as the clip end).
-                already_snapped = (
-                    self._nearest_boundary(strong_ends, orig_end, 0.15, min_val=min_end, max_val=max_end)
-                    or self._nearest_boundary(clause_ends, orig_end, 0.001, min_val=min_end, max_val=max_end)
+                # 1. If already right on a true sentence boundary, keep it.
+                already_snapped = self._nearest_boundary(
+                    sentence_ends, orig_end, 0.2, min_val=min_end, max_val=max_end
                 )
                 if already_snapped is not None:
                     new_end = already_snapped
                 else:
-                    op_idx = bisect.bisect_left(phrase_openers, orig_end)
+                    # 2. If orig_end landed right at/just past a new sentence opener
+                    # (LLM read the next line's timestamp or included 1-2 opener words),
+                    # snap backward to the preceding true sentence end.
+                    op_idx = bisect.bisect_left(phrase_openers, orig_end - 1.0)
                     if op_idx < len(phrase_openers) and phrase_openers[op_idx] < orig_end + 1.0:
                         limit = min(phrase_openers[op_idx] - 1e-9, max_end)
-                        for pool in (strong_ends, clause_ends, fallback_ends):
-                            prev_idx = bisect.bisect_right(pool, limit) - 1
-                            if prev_idx >= 0 and pool[prev_idx] >= min_end:
-                                new_end = pool[prev_idx]
-                                break
+                        prev_idx = bisect.bisect_right(sentence_ends, limit) - 1
+                        if prev_idx >= 0 and sentence_ends[prev_idx] >= max(min_end, orig_end - 6.0):
+                            new_end = sentence_ends[prev_idx]
 
+                # 3. Prefer true sentence ends before clause/pause/fallback ends.
                 if new_end is None:
-                    # Prefer sentence/pause boundaries within 2.5s, then clause breaks, then wider 5s search
                     for pool, tol in (
-                        (strong_ends, 2.5),
-                        (clause_ends, 2.5),
-                        (strong_ends, 5.0),
-                        (clause_ends, 5.0),
+                        (sentence_ends, 3.0),
+                        (sentence_ends, 6.0),
+                        (sentence_ends, 10.0),
+                        (clause_ends, 3.0),
+                        (pause_ends, 3.0),
+                        (pause_ends, 5.0),
                         (fallback_ends, 5.0),
                     ):
                         cand = self._nearest_boundary(pool, orig_end, tol, min_val=min_end, max_val=max_end)
                         if cand is not None:
                             new_end = cand
                             break
+
+                # 4. If clip was hard-trimmed to max_duration (no end within window),
+                # search up to 20s backward from max_end for a clean sentence end.
+                if new_end is None:
+                    for pool in (sentence_ends, clause_ends, pause_ends, fallback_ends):
+                        idx = bisect.bisect_right(pool, max_end)
+                        if idx > 0 and pool[idx - 1] >= max(min_end, max_end - 20.0):
+                            new_end = pool[idx - 1]
+                            break
             else:
-                new_end = self._nearest_boundary(strong_ends, orig_end, 5.0, min_val=min_end, max_val=max_end)
+                new_end = self._nearest_boundary(sentence_ends, orig_end, 5.0, min_val=min_end, max_val=max_end)
 
             if new_end is None:
                 new_end = orig_end
 
-            # If we couldn't snap end without exceeding max_duration, snap backward to a natural end
-            if new_end == orig_end and new_end - new_start > max_duration:
-                for pool in (strong_ends, clause_ends, fallback_ends) if is_word_level else (strong_ends,):
+            # If we still exceed max_duration, snap backward to a natural sentence end
+            if new_end - new_start > max_duration:
+                for pool in (sentence_ends, clause_ends, pause_ends, fallback_ends) if is_word_level else (sentence_ends,):
                     idx = bisect.bisect_right(pool, max_end)
                     if idx > 0 and pool[idx - 1] >= min_end:
                         new_end = pool[idx - 1]

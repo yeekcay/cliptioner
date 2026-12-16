@@ -186,6 +186,15 @@ function refreshUI() {
     // Audio
     show('transitionRow', radio('audio_mode') === 'extend');
     $('#bgVolumeValue').textContent = $('#bg_volume').value + '%';
+    const bgNorm = val('bg_audio').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+    const introDup = val('intro_audio') && bgNorm.includes(val('intro_audio').toLowerCase());
+    const outroDup = val('outro_audio') && bgNorm.includes(val('outro_audio').toLowerCase());
+    if (introDup || outroDup) {
+        infobar($('#audioWarning'), 'warning',
+            '<strong>Same file used for sound effect and background music.</strong> Intro/outro sounds play at 100% volume and are meant for short SFX — clear the duplicate to keep music volume steady.');
+    } else {
+        $('#audioWarning').innerHTML = '';
+    }
 
     // Single pass only matters when captions/intro are rendered
     refreshToggles();
