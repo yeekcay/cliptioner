@@ -53,6 +53,8 @@ build/
 dist/
 installer_output/
 *.spec
+installer/tools/
+installer/Cliptioner.exe
 
 # Assets (icons, images not needed for source)
 assets/
@@ -76,6 +78,10 @@ start.bat
 docs/improvements.md
 merge_history.py
 progress.txt
+
+# Local UI settings & test artifacts
+.ui-settings.json
+ollama_test_result.txt
 
 # Clip history (user-specific)
 *_clip_history.json

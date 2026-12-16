@@ -1,3 +1,4 @@
+import gc
 import math
 import multiprocessing
 import os
@@ -6,16 +7,12 @@ import shutil
 import time
 import logging
 import subprocess
+from typing import Any
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
-from moviepy import (VideoFileClip, clips_array, concatenate_videoclips,
-                       ImageClip, CompositeVideoClip, VideoClip, vfx)
-import whisperx
-from whisperx.diarize import assign_word_speakers
-from pyannote.audio import Pipeline as PyannotePipeline
 
 from modules.captioner.caption_groups import get_caption_groups
 from modules.captioner.ffmpeg_renderer import render as render_ffmpeg
+from modules.captioner.speaker_cleanup import fixup_speaker_labels
 
 import config
 from config import (
@@ -34,7 +31,6 @@ from config import (
     CAPTION_POSITION_TOP,
     CAPTION_POSITION_CENTER,
     CAPTION_POSITION_BOTTOM,
-    MODEL_NAME,
     LANGUAGE,
     NUM_THREADS,
     USE_BACKGROUND_VIDEO,
@@ -83,19 +79,23 @@ def detect_device():
 
 class VideoTools:
     # Initialize the VideoTools class with a VideoFileClip
-    clip: VideoFileClip = None
+    clip: Any = None
 
-    def __init__(self, clip: VideoFileClip) -> None:
+    def __init__(self, clip: Any) -> None:
         """Constructor to initialize the VideoFileClip."""
         self.clip = clip
 
-    def __deinit__(self) -> None:
+    def __del__(self) -> None:
         """Destructor to clean up resources."""
-        if self.clip:
-            self.clip.close()  # Close the clip to free resources
-            self.clip = None  # Set clip to None to avoid dangling reference
+        clip = getattr(self, 'clip', None)
+        if clip:
+            try:
+                clip.close()
+            except Exception:
+                pass
+            self.clip = None
 
-    def crop(self, width: int, height: int) -> VideoFileClip:
+    def crop(self, width: int, height: int) -> Any:
         """Crop the video clip to the specified width and height.
 
         Args:
@@ -105,6 +105,7 @@ class VideoTools:
         Returns:
             VideoFileClip: The cropped video clip.
         """
+        from moviepy import vfx
         # Get the original dimensions of the video clip
         original_width, original_height = self.clip.size
 
@@ -156,7 +157,7 @@ class Tools:
 
 class BackgroudVideo:
     @staticmethod
-    def get_clip(duration: float, background_path: str = None) -> VideoFileClip:
+    def get_clip(duration: float, background_path: str = None) -> Any:
         """
         Retrieves a background video clip, trims it to the specified duration,
         and crops it to the target resolution.
@@ -165,6 +166,7 @@ class BackgroudVideo:
         :param background_path: Optional path to a specific background video. If None, selects randomly.
         :return: A cropped and trimmed VideoFileClip object.
         """
+        from moviepy import VideoFileClip
         # Select a clip - either specified or random
         if background_path:
             full_clip = VideoFileClip(background_path)
@@ -199,7 +201,7 @@ class BackgroudVideo:
         return os.path.join(BACKGROUND_VIDEOS_DIR, clip)
     
     @staticmethod
-    def trim_clip(clip: VideoFileClip, duration: float) -> VideoFileClip:
+    def trim_clip(clip: Any, duration: float) -> Any:
         """
         Trims a video clip to a specified duration.
 
@@ -236,6 +238,7 @@ class BackgroudVideo:
 
         :return: None
         """
+        from moviepy import VideoFileClip
         clips = os.listdir(BACKGROUND_VIDEOS_DIR)
         for clip_name in clips:
             # Load each clip and crop it to the full resolution
@@ -256,7 +259,7 @@ class VideoCreation:
     max_words = None
     remove_punctuation = False
 
-    def __init__(self, clip: VideoFileClip = None, background_path: str = None, caption_position: str = None, single_color: bool = False, max_words: int = None, remove_punctuation: bool = None, video_path: str = None, whisper_model: str = None) -> None:
+    def __init__(self, clip: Any = None, background_path: str = None, caption_position: str = None, single_color: bool = False, max_words: int = None, remove_punctuation: bool = None, video_path: str = None, whisper_model: str = None) -> None:
         # Initialize the VideoCreation object with a video clip
         self.clip = clip
         self.audio = clip.audio if clip is not None else None  # Extract audio from the video clip
@@ -267,21 +270,66 @@ class VideoCreation:
         self.remove_punctuation = remove_punctuation if remove_punctuation is not None else REMOVE_PUNCTUATION  # Store punctuation setting
         self.video_path = video_path  # Store video path for transcription lookup
         self.whisper_model = whisper_model if whisper_model else WHISPERX_MODEL
+        self._loaded_from_clipper = False
+        self._needs_diarization = False
 
-    def __deinit__(self) -> None:
+    def __del__(self) -> None:
         # Clean up resources by closing video and background clips
-        if self.clip:
-            self.clip.close()
+        clip = getattr(self, 'clip', None)
+        if clip:
+            try:
+                clip.close()
+            except Exception:
+                pass
             self.clip = None
-        if self.background_clip:
-            self.background_clip.close()
+        bg = getattr(self, 'background_clip', None)
+        if bg:
+            try:
+                bg.close()
+            except Exception:
+                pass
             self.background_clip = None
 
     def get_transcription(self):
         """Load or generate the transcription for this video."""
         transcription = self.load_saved_transcription()
         if transcription:
-            logging.info("✅ Using saved transcription from clipper (no warmup issues!)")
+            logging.info("✅ Using saved transcription (cached)")
+            # Clip slices from the clipper derive from an already-cleaned parent
+            # transcription; re-running fixup on a short slice would mislabel
+            # real single-word interjections as ghost clusters.
+            if self._loaded_from_clipper:
+                return transcription
+            # A cache saved without speaker labels (e.g. before HF token or
+            # with --no-diarize) or with different speaker-count hints can run
+            # just Stage 3 diarization and update the cache instead of
+            # re-transcribing Stages 1 & 2.
+            needs_diar = (
+                config.ENABLE_DIARIZATION
+                and config.HUGGINGFACE_TOKEN
+                and self.video_path
+                and (self._needs_diarization or not any(w.get('speaker') for w in transcription))
+            )
+            if needs_diar:
+                try:
+                    import whisperx
+                    from whisperx.diarize import assign_word_speakers
+                    logging.info("Running speaker diarization (Stage 3) on cached transcription...")
+                    audio_data = whisperx.load_audio(self.video_path)
+                    diarize_df = self._run_diarization(audio_data)
+                    if diarize_df is not None:
+                        ts_words = [w for w in transcription if w.get('timestamp')]
+                        wf = [{'word': w['text'], 'start': w['timestamp'][0], 'end': w['timestamp'][1]}
+                              for w in ts_words]
+                        assign_word_speakers(diarize_df, {'segments': [{'words': wf}]}, fill_nearest=True)
+                        for w, dw in zip(ts_words, wf):
+                            w['speaker'] = dw.get('speaker')
+                        transcription = fixup_speaker_labels(transcription)
+                        self.save_transcription_cache(transcription)
+                        return transcription
+                except Exception as dia_err:
+                    logging.warning(f'Could not add speaker labels to cache: {dia_err}')
+            transcription = fixup_speaker_labels(transcription)
             return transcription
         
         logging.info("No saved transcription found, generating new one...")
@@ -293,7 +341,7 @@ class VideoCreation:
         self.save_transcription_cache(transcription)
         return transcription
 
-    def process(self) -> VideoClip:
+    def process(self) -> Any:
         # Main processing function to create the final video
         self.clip = self.create_final_clip()  # Create the final video clip
         
@@ -305,6 +353,7 @@ class VideoCreation:
     def create_final_clip(self):
         # Create the final video clip with or without a background
         if self.background_path or USE_BACKGROUND_VIDEO:
+            from moviepy import clips_array
             # Background mode: combine with background video
             self.background_clip = BackgroudVideo.get_clip(self.clip.duration, self.background_path)  # Get background video clip
 
@@ -375,6 +424,8 @@ class VideoCreation:
         video_basename = os.path.splitext(os.path.basename(video_path))[0]
         
         # 1. Try to find clipper transcription file (clip_XX_Title_transcription.json)
+        self._loaded_from_clipper = False
+        self._needs_diarization = False
         transcription_file = os.path.join(video_dir, f"{video_basename}_transcription.json")
         if os.path.exists(transcription_file):
             try:
@@ -385,6 +436,7 @@ class VideoCreation:
                     logging.info(f"Loaded transcription from: {transcription_file}")
                     logging.info(f"  Clip range: {data.get('clip_start', 0):.1f}s - {data.get('clip_end', 0):.1f}s")
                     logging.info(f"  Segments: {len(transcription)}")
+                    self._loaded_from_clipper = True
                     return transcription
             except Exception as e:
                 logging.warning(f"Failed to load clipper transcription file: {e}")
@@ -403,18 +455,25 @@ class VideoCreation:
                     if cached_hash and current_hash and cached_hash != current_hash:
                         logging.info(f"Cache file hash mismatch (video changed?), re-transcribing...")
                     else:
-                        # Verify speaker count settings match
-                        import config as _cfg
+                        # Reuse Stages 1 & 2 even if diarization settings changed —
+                        # mark for Stage 3 re-diarization instead of re-transcribing.
                         cached_min = data.get('min_speakers')
                         cached_max = data.get('max_speakers')
-                        current_min = getattr(_cfg, 'MIN_SPEAKERS', None)
-                        current_max = getattr(_cfg, 'MAX_SPEAKERS', None)
-                        if cached_min != current_min or cached_max != current_max:
-                            logging.info(f"Cache speaker count mismatch (was min={cached_min}/max={cached_max}, now min={current_min}/max={current_max}), re-transcribing...")
-                        else:
-                            logging.info(f"Loaded transcription from cache: {cache_path}")
-                            logging.info(f"  Segments: {len(transcription)}")
-                            return transcription
+                        current_min = getattr(config, 'MIN_SPEAKERS', None)
+                        current_max = getattr(config, 'MAX_SPEAKERS', None)
+                        if config.ENABLE_DIARIZATION and config.HUGGINGFACE_TOKEN:
+                            if cached_min != current_min or cached_max != current_max:
+                                logging.info(
+                                    f"Cache speaker count changed (was min={cached_min}/max={cached_max}, "
+                                    f"now min={current_min}/max={current_max}) — will re-run diarization only."
+                                )
+                                self._needs_diarization = True
+                            elif data.get('enable_diarization') is False:
+                                logging.info("Cached transcription has no speaker data — will run diarization only.")
+                                self._needs_diarization = True
+                        logging.info(f"Loaded transcription from cache: {cache_path}")
+                        logging.info(f"  Segments: {len(transcription)}")
+                        return transcription
             except Exception as e:
                 logging.warning(f"Failed to load transcription cache: {e}")
         
@@ -447,6 +506,135 @@ class VideoCreation:
         except Exception as e:
             logging.warning(f"Failed to save transcription cache: {e}")
 
+    def _run_diarization(self, audio_data):
+        """Run pyannote diarization on a 16 kHz waveform.
+
+        Returns the speaker-segment DataFrame (columns: segment/label/speaker/
+        start/end) or None if diarization failed — callers continue without
+        labels.
+        """
+        try:
+            import torch
+            import pandas as pd
+            from pyannote.audio import Pipeline as PyannotePipeline
+            logging.info("=== STAGE 3/3: Loading speaker diarization model ===")
+            logging.info("Using pyannote/speaker-diarization-community-1 (improved accuracy + exclusive diarization)...")
+            logging.info("If the model is not cached, it will be downloaded (one-time)...")
+
+            diarize_device = "cpu"
+            try:
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                    torch.cuda.synchronize()
+                    diarize_device = "cuda"
+                    logging.info("Loading pyannote pipeline on GPU...")
+                else:
+                    logging.info("Loading pyannote pipeline on CPU (no CUDA available)...")
+            except Exception:
+                logging.info("Loading pyannote pipeline on CPU (torch import failed)...")
+
+            try:
+                pipeline = PyannotePipeline.from_pretrained(
+                    "pyannote/speaker-diarization-community-1",
+                    token=config.HUGGINGFACE_TOKEN,
+                )
+                if pipeline is None:
+                    raise RuntimeError(
+                        "Pipeline.from_pretrained returned None. The model is gated — "
+                        "accept conditions at https://hf.co/pyannote/speaker-diarization-community-1 "
+                        "and ensure your HUGGINGFACE_TOKEN is valid."
+                    )
+                if diarize_device == "cuda":
+                    pipeline.to(torch.device("cuda"))
+            except Exception as gpu_err:
+                if diarize_device == "cuda":
+                    logging.warning(f"GPU diarization failed ({gpu_err}), falling back to CPU...")
+                    torch.cuda.empty_cache()
+                    pipeline = PyannotePipeline.from_pretrained(
+                        "pyannote/speaker-diarization-community-1",
+                        token=config.HUGGINGFACE_TOKEN,
+                    )
+                    if pipeline is None:
+                        raise RuntimeError(
+                            "Pipeline.from_pretrained returned None. The model is gated — "
+                            "accept conditions at https://hf.co/pyannote/speaker-diarization-community-1 "
+                            "and ensure your HUGGINGFACE_TOKEN is valid."
+                        )
+                else:
+                    raise
+
+            logging.info("Diarization model loaded successfully.")
+
+            # Run diarization with optional speaker count hints
+            import config as _cfg
+            diarize_kwargs = {}
+            if getattr(_cfg, 'MIN_SPEAKERS', None) is not None:
+                diarize_kwargs['min_speakers'] = _cfg.MIN_SPEAKERS
+            if getattr(_cfg, 'MAX_SPEAKERS', None) is not None:
+                diarize_kwargs['max_speakers'] = _cfg.MAX_SPEAKERS
+
+            # Optional lightweight voice band-pass (80Hz-7.5kHz) to reduce
+            # low-frequency game/music rumble before speaker embedding extraction
+            diar_audio = audio_data
+            if getattr(config, 'DIARIZE_BANDPASS', True) and len(audio_data) > 64:
+                try:
+                    from scipy.signal import butter, sosfiltfilt
+                    sos = butter(4, [80.0, 7500.0], btype='bandpass', fs=16000, output='sos')
+                    diar_audio = sosfiltfilt(sos, audio_data).astype(np.float32, copy=False)
+                except Exception as bp_err:
+                    logging.debug(f'Diarization band-pass skipped: {bp_err}')
+
+            audio_input = {
+                'waveform': torch.from_numpy(np.ascontiguousarray(diar_audio)[None, :]),
+                'sample_rate': 16000
+            }
+
+            diarization_output = pipeline(audio_input, **diarize_kwargs)
+
+            # Use exclusive speaker diarization for better word alignment
+            try:
+                diarization_to_use = diarization_output.exclusive_speaker_diarization
+                logging.info("Using exclusive speaker diarization (better word alignment).")
+            except AttributeError:
+                logging.info("Exclusive diarization not available, using standard diarization.")
+                diarization_to_use = diarization_output
+
+            diarize_df = pd.DataFrame(
+                diarization_to_use.itertracks(yield_label=True),
+                columns=['segment', 'label', 'speaker']
+            )
+            diarize_df['start'] = diarize_df['segment'].apply(lambda x: x.start)
+            diarize_df['end'] = diarize_df['segment'].apply(lambda x: x.end)
+
+            # Merge duplicate clusters: pyannote can split one voice into two
+            # labels. Near-identical centroid embeddings get unified.
+            try:
+                from modules.captioner.speaker_cleanup import merge_duplicate_speakers
+                emb = getattr(diarization_output, 'speaker_embeddings', None)
+                if emb is not None:
+                    labels = list(diarization_output.speaker_diarization.labels())
+                    durations = diarize_df.groupby('speaker').apply(
+                        lambda g: float((g['end'] - g['start']).sum())).to_dict()
+                    merge_map = merge_duplicate_speakers(
+                        labels, emb, durations,
+                        threshold=getattr(config, 'SPEAKER_MERGE_SIMILARITY', 0.75))
+                    if merge_map:
+                        logging.info(f'Merged duplicate speaker clusters: {merge_map}')
+                        diarize_df['speaker'] = diarize_df['speaker'].map(
+                            lambda s: merge_map.get(s, s))
+            except Exception as merge_err:
+                logging.warning(f'Speaker cluster merge skipped: {merge_err}')
+
+            del pipeline
+            gc.collect()
+            return diarize_df
+
+        except Exception as e:
+            logging.error(f"Speaker diarization failed: {type(e).__name__}: {e}")
+            logging.info("Continuing without speaker detection...")
+            return None
+
+
     def create_transcription(self, audio=None, audio_path=None):
         """Generate transcription using WhisperX 3-stage pipeline.
 
@@ -464,13 +652,15 @@ class VideoCreation:
             # Create a unique file name for the audio file
             temp_file = os.path.join(_temp_dir, f"cliptioner_{time.time() * 10**20:.0f}.mp3")
             file_dir = temp_file
-            audio.write_audiofile(file_dir, codec="mp3", verbose=False, logger=None)
+            audio.write_audiofile(file_dir, codec="mp3", logger=None)
             
             # Wait until the audio file is created
             while not os.path.exists(file_dir):
                 time.sleep(0.01)
         
         try:
+            import whisperx
+            from whisperx.diarize import assign_word_speakers
             # Detect device (GPU or CPU)
             device = detect_device()
             
@@ -485,9 +675,35 @@ class VideoCreation:
             logging.info("If the model is not cached, it will be downloaded (one-time, ~3 GB)...")
             
             # STAGE 1: Transcription with faster-whisper
+            # Resolve the model ourselves first: huggingface_hub recreates the
+            # snapshot symlinks on every snapshot_download call, and Windows can
+            # refuse to traverse a fresh symlink (WinError 448 / ctranslate2
+            # "unable to open model.bin"). Read the link *string* (no traversal),
+            # then hardlink the real blob into a stable dir of real files.
+            model_ref = whisper_model
+            if not os.path.isdir(whisper_model):
+                try:
+                    from faster_whisper import download_model
+                    model_dir = download_model(whisper_model)
+                    stable = os.path.join(os.path.dirname(os.path.dirname(model_dir)),
+                                          'materialized', os.path.basename(model_dir))
+                    os.makedirs(stable, exist_ok=True)
+                    for fname in os.listdir(model_dir):
+                        src = os.path.join(model_dir, fname)
+                        if os.path.islink(src):
+                            src = os.path.normpath(os.path.join(model_dir, os.readlink(src)))
+                        dst = os.path.join(stable, fname)
+                        if not os.path.exists(dst):
+                            try:
+                                os.link(src, dst)  # hardlink: instant, no extra space
+                            except OSError:
+                                shutil.copy2(src, dst)
+                    model_ref = stable
+                except Exception as dl_err:
+                    logging.warning(f'Could not pre-resolve model path ({dl_err}); loading by name')
             model = whisperx.load_model(
-                whisper_model, 
-                device=device, 
+                model_ref,
+                device=device,
                 compute_type=compute_type,
                 language=LANGUAGE
             )
@@ -501,7 +717,6 @@ class VideoCreation:
             
             # Clean up model from memory if needed
             del model
-            import gc
             gc.collect()
             try:
                 import torch
@@ -541,137 +756,62 @@ class VideoCreation:
             # STAGE 3: Speaker Diarization (optional)
             speaker_segments = None
             diarization_success = False  # Track if diarization completed successfully
-            
-            if config.ENABLE_DIARIZATION and HUGGINGFACE_TOKEN:
-                try:
-                    logging.info("=== STAGE 3/3: Loading speaker diarization model ===")
-                    logging.info("Using pyannote/speaker-diarization-community-1 (improved accuracy + exclusive diarization)...")
-                    logging.info("If the model is not cached, it will be downloaded (one-time)...")
 
-                    # Clear CUDA cache and determine device
-                    diarize_device = "cpu"
-                    try:
-                        import torch
-                        if torch.cuda.is_available():
-                            torch.cuda.empty_cache()
-                            torch.cuda.synchronize()
-                            diarize_device = "cuda"
-                            logging.info("Loading pyannote pipeline on GPU...")
-                        else:
-                            logging.info("Loading pyannote pipeline on CPU (no CUDA available)...")
-                    except Exception:
-                        logging.info("Loading pyannote pipeline on CPU (torch import failed)...")
-
-                    try:
-                        pipeline = PyannotePipeline.from_pretrained(
-                            "pyannote/speaker-diarization-community-1",
-                            token=HUGGINGFACE_TOKEN,
-                        )
-                        if pipeline is None:
-                            raise RuntimeError(
-                                "Pipeline.from_pretrained returned None. The model is gated — "
-                                "accept conditions at https://hf.co/pyannote/speaker-diarization-community-1 "
-                                "and ensure your HUGGINGFACE_TOKEN is valid."
-                            )
-                        if diarize_device == "cuda":
-                            pipeline.to(torch.device("cuda"))
-                    except Exception as gpu_err:
-                        if diarize_device == "cuda":
-                            logging.warning(f"GPU diarization failed ({gpu_err}), falling back to CPU...")
-                            torch.cuda.empty_cache()
-                            pipeline = PyannotePipeline.from_pretrained(
-                                "pyannote/speaker-diarization-community-1",
-                                token=HUGGINGFACE_TOKEN,
-                            )
-                            if pipeline is None:
-                                raise RuntimeError(
-                                    "Pipeline.from_pretrained returned None. The model is gated — "
-                                    "accept conditions at https://hf.co/pyannote/speaker-diarization-community-1 "
-                                    "and ensure your HUGGINGFACE_TOKEN is valid."
-                                )
-                        else:
-                            raise
-
-                    logging.info("Diarization model loaded successfully.")
-                    
-                    # Run diarization with optional speaker count hints
-                    # Read from config at runtime (CLI may override these)
-                    import config as _cfg
-                    diarize_kwargs = {}
-                    if getattr(_cfg, 'MIN_SPEAKERS', None) is not None:
-                        diarize_kwargs['min_speakers'] = _cfg.MIN_SPEAKERS
-                    if getattr(_cfg, 'MAX_SPEAKERS', None) is not None:
-                        diarize_kwargs['max_speakers'] = _cfg.MAX_SPEAKERS
-                    
-                    # Pass audio as waveform dict (already loaded by WhisperX)
-                    audio_input = {
-                        'waveform': torch.from_numpy(audio_data[None, :]),
-                        'sample_rate': 16000
-                    }
-                    
-                    diarization_output = pipeline(audio_input, **diarize_kwargs)
-                    
-                    # Use exclusive speaker diarization for better alignment with transcription timestamps
-                    try:
-                        exclusive_diarization = diarization_output.exclusive_speaker_diarization
-                        logging.info("Using exclusive speaker diarization (better word alignment).")
-                        diarization_to_use = exclusive_diarization
-                    except AttributeError:
-                        logging.info("Exclusive diarization not available, using standard diarization.")
-                        diarization_to_use = diarization_output
-                    
-                    # Convert pyannote Annotation to DataFrame format expected by assign_word_speakers
-                    import pandas as pd
-                    diarize_df = pd.DataFrame(
-                        diarization_to_use.itertracks(yield_label=True),
-                        columns=['segment', 'label', 'speaker']
-                    )
-                    diarize_df['start'] = diarize_df['segment'].apply(lambda x: x.start)
-                    diarize_df['end'] = diarize_df['segment'].apply(lambda x: x.end)
-                    
-                    # Assign speakers to words using WhisperX's assign_word_speakers
-                    result = assign_word_speakers(diarize_df, result)
-                    speaker_segments = diarize_df
-                    
-                    # Count unique speakers from the result (after assignment)
+            if config.ENABLE_DIARIZATION and config.HUGGINGFACE_TOKEN:
+                speaker_segments = self._run_diarization(audio_data)
+                if speaker_segments is not None:
+                    result = assign_word_speakers(speaker_segments, result, fill_nearest=True)
                     unique_speakers = set()
                     for segment in result.get("segments", []):
                         for word in segment.get("words", []):
                             if "speaker" in word:
                                 unique_speakers.add(word["speaker"])
-                    
                     if unique_speakers:
                         logging.info(f"Detected {len(unique_speakers)} speaker(s): {', '.join(sorted(unique_speakers))}")
                         diarization_success = True
                     else:
                         logging.warning("Speaker diarization completed but no speakers were assigned to words")
-                    
-                    del pipeline
-                    gc.collect()
-
-                except Exception as e:
-                    logging.error(f"Speaker diarization failed: {type(e).__name__}: {e}")
-                    logging.info("Continuing without speaker detection...")
-                    diarization_success = False
             
-            # Extract timestamps and words from the result
+            # Extract timestamps and words from the result, interpolating any
+            # unaligned words (missing start/end) from neighboring words or segment bounds
             timestamps = []
             
             for segment in result["segments"]:
-                if "words" not in segment:
+                words = segment.get("words")
+                if not words:
                     continue
-                    
-                for word_info in segment["words"]:
-                    # WhisperX alignment is more accurate, so we don't need CAPTION_START_OFFSET
-                    # But we can still apply it if configured
-                    start_time = word_info.get('start', 0)
-                    end_time = word_info.get('end', start_time + 0.5)
+                seg_start = float(segment.get("start", 0.0))
+                seg_end = float(segment.get("end", seg_start + 0.5))
+                n_words = len(words)
+
+                for wi, word_info in enumerate(words):
                     text = word_info.get('word', '').strip()
-                    # Only use speaker data if diarization completed successfully
-                    speaker = word_info.get('speaker', None) if diarization_success else None
-                    
                     if not text:
                         continue
+
+                    start_time = word_info.get('start')
+                    end_time = word_info.get('end')
+                    if start_time is None or end_time is None:
+                        prev_end = timestamps[-1]['timestamp'][1] if timestamps else seg_start
+                        next_start = None
+                        for nxt in words[wi + 1:]:
+                            if nxt.get('start') is not None:
+                                next_start = float(nxt['start'])
+                                break
+                        if next_start is None:
+                            next_start = max(seg_end, prev_end + 0.25)
+                        if start_time is None:
+                            start_time = prev_end
+                        if end_time is None:
+                            remaining = max(1, sum(1 for w in words[wi:] if w.get('start') is None))
+                            end_time = min(next_start, start_time + max(0.15, (next_start - start_time) / remaining))
+                    start_time = float(start_time)
+                    end_time = float(end_time)
+                    if end_time <= start_time:
+                        end_time = start_time + 0.15
+
+                    # Only use speaker data if diarization completed successfully
+                    speaker = word_info.get('speaker', None) if diarization_success else None
                     
                     # Optional: Apply caption start offset if still needed
                     if CAPTION_START_OFFSET > 0:
@@ -686,37 +826,10 @@ class VideoCreation:
                     })
             
             logging.info(f"Transcription complete: {len(timestamps)} words")
-            
-            # Speaker consistency correction: Fix early speaker detection errors
-            if config.ENABLE_DIARIZATION and len(timestamps) > 0:
-                # Count speaker occurrences across entire video
-                speaker_counts = {}
-                for ts in timestamps:
-                    speaker = ts.get('speaker')
-                    if speaker:
-                        speaker_counts[speaker] = speaker_counts.get(speaker, 0) + 1
-                
-                if speaker_counts:
-                    # Find the most common speaker (likely the main speaker)
-                    dominant_speaker = max(speaker_counts, key=speaker_counts.get)
-                    
-                    # Correct first words if they have uncertain/minority speakers
-                    # This fixes the "warm-up" period where diarization is uncertain
-                    # Use larger window for short clips (errors are more impactful)
-                    if len(timestamps) < 50:  # Short clip (<50 words, ~10-15 seconds)
-                        correction_window = min(20, len(timestamps))  # Correct up to 40%
-                    else:  # Normal/long clip
-                        correction_window = min(10, len(timestamps))  # Correct first 10 words
-                    for i in range(correction_window):
-                        current_speaker = timestamps[i].get('speaker')
-                        if current_speaker and current_speaker in speaker_counts:
-                            # If this speaker appears less than 20% of the time, it's likely wrong
-                            total_words = sum(speaker_counts.values())
-                            speaker_ratio = speaker_counts[current_speaker] / total_words
-                            if speaker_ratio < 0.2:
-                                # Reassign to dominant speaker
-                                timestamps[i]['speaker'] = dominant_speaker
-                                logging.debug(f"Corrected word {i}: {current_speaker} → {dominant_speaker}")
+
+            # Merge tiny spillover clusters and smooth boundary mislabels so
+            # captions get consistent colors (replaces the old warm-up fix).
+            fixup_speaker_labels(timestamps)
             
         finally:
             # Clean up the temporary audio file (if we created one)
@@ -757,12 +870,13 @@ class VideoCreation:
             
             if pos + 1 < len(timestamps):
                 next_word_start = timestamps[pos + 1]['timestamp'][0]
+                next_speaker = timestamps[pos + 1].get('speaker', None)
                 gap_to_next = next_word_start - word_end
                 
                 # Break if: speaker changes, gap is large, or we have enough words
-                if (speaker != group_speaker or 
+                if (next_speaker != group_speaker or 
                     gap_to_next > 0.5 or 
-                    len(queued_words) >= self.max_words):  # Max words per caption (configurable)
+                    len(queued_words) + 1 >= self.max_words):  # Max words per caption (configurable)
                     should_break = True
             else:
                 # Last word - always break after this
@@ -805,25 +919,24 @@ class VideoCreation:
                     if gap_duration > 0.01:  # Only add if gap is meaningful
                         clips.append(clip.subclipped(current_time_rounded, caption_start))
                 
-                # Hybrid speaker assignment: use first speaker, but check for dominance
+                # Color by the majority speaker, not the first word: a
+                # mislabeled first word must not repaint the whole caption.
                 caption_speaker = group_speaker  # Default: first speaker
-                
-                # Count words per speaker to check for dominance
+
                 if len(queued_words) > 1:  # Only check if multiple words
                     speaker_counts = {}
                     for word in queued_words:
                         word_speaker = word.get('speaker')
                         if word_speaker:
                             speaker_counts[word_speaker] = speaker_counts.get(word_speaker, 0) + 1
-                    
-                    # If a different speaker is clearly dominant, use them instead
+
                     if speaker_counts:
                         total_words = sum(speaker_counts.values())
-                        for speaker, count in speaker_counts.items():
-                            dominance_ratio = count / total_words
-                            # If this speaker has >= threshold AND it's not the first speaker
-                            if dominance_ratio >= SPEAKER_DOMINANCE_THRESHOLD and speaker != group_speaker:
-                                caption_speaker = speaker  # Override with dominant speaker
+                        winner, wcount = max(speaker_counts.items(), key=lambda kv: kv[1])
+                        if (winner != group_speaker
+                                and wcount > speaker_counts.get(group_speaker, 0)
+                                and wcount / total_words >= config.SPEAKER_DOMINANCE_THRESHOLD):
+                            caption_speaker = winner  # Override with majority speaker
                 # Combine all queued words into one caption text
                 caption_text = " ".join([w['text'] for w in queued_words])
                 
@@ -858,12 +971,14 @@ class VideoCreation:
             if remaining_duration > 0.01:
                 clips.append(clip.subclipped(current_time, clip.duration))
 
+        from moviepy import concatenate_videoclips
         clip = concatenate_videoclips(clips)  # Concatenate all clips with captions
 
         return clip  # Return the final clip with captions
 
     def add_text_to_video(self, clip, text, speaker=None):
         """Add text overlay to the video clip with optional speaker color."""
+        from moviepy import ImageClip, CompositeVideoClip
         text_image = self.create_text_image(
             text,
             os.path.join(FONTS_DIR, FONT_NAME),
@@ -914,6 +1029,7 @@ class VideoCreation:
 
     def create_text_image(self, text, font_path, font_size, max_width, speaker=None):
         """Create an image with the specified text and speaker-based color, with word wrapping."""
+        from PIL import Image, ImageDraw, ImageFont
         # Add speaker label if enabled
         if speaker and SHOW_SPEAKER_LABELS:
             # Format speaker ID nicely (e.g., "SPEAKER_00" -> "Speaker 1")
@@ -1001,19 +1117,25 @@ class VideoCreation:
         return image
 
 
-import time
-import shutil
-import multiprocessing
-from moviepy import VideoFileClip
+def apply_config_overrides(overrides: dict = None):
+    """Apply runtime config overrides (CLI flags) to the config module.
 
-def start_process(file_name, processes_status_dict, video_queue: multiprocessing.Queue, background_path: str = None, caption_position: str = None, output_folder: str = None, single_color: bool = False, max_words: int = None, remove_punctuation: bool = None, whisper_model: str = None):
+    Worker processes are spawned on Windows and re-import config.py with its defaults,
+    so overrides must be re-applied explicitly in each worker.
+    """
+    for key, value in (overrides or {}).items():
+        if key == 'SPEAKER_COLORS':
+            config.SPEAKER_COLORS.update(value)
+        else:
+            setattr(config, key, value)
+
+
+def start_process(file_name, background_path: str = None, caption_position: str = None, output_folder: str = None, single_color: bool = False, max_words: int = None, remove_punctuation: bool = None, whisper_model: str = None, render_options: dict = None):
     """
     Process a video file by applying transformations and saving the output.
 
     Args:
         file_name (str): The name of the video file to process.
-        processes_status_dict (dict): A dictionary to track the status of processes.
-        video_queue (multiprocessing.Queue): A queue to manage video processing tasks.
         background_path (str): Optional path to background video file.
         caption_position (str): Optional caption position (top/center/bottom).
         output_folder (str): Optional output folder path.
@@ -1021,16 +1143,14 @@ def start_process(file_name, processes_status_dict, video_queue: multiprocessing
         max_words (int): Maximum words per caption.
         remove_punctuation (bool): If True, remove punctuation from captions.
         whisper_model (str): Optional WhisperX model name.
+        render_options (dict): Extra kwargs for the ffmpeg renderer (audio overlays, custom caption, smart crop).
+
+    Returns:
+        str: Path of the rendered output video.
     """
     
     logging.info(f"Processing: {file_name}")  # Log the start of processing
     start_time = time.time()  # Record the start time
-
-    # Get the current process identifier
-    process_identifier = multiprocessing.current_process().pid
-
-    # Mark the process as not finished in the status dictionary
-    processes_status_dict[process_identifier] = False
 
     # Locate the input file
     if os.path.exists(file_name):
@@ -1059,6 +1179,7 @@ def start_process(file_name, processes_status_dict, video_queue: multiprocessing
 
     if background_path or USE_BACKGROUND_VIDEO:
         # Fallback to MoviePy pipeline for background/combined mode
+        from moviepy import VideoFileClip
         input_video = VideoFileClip(input_path)
         output_video = VideoCreation(input_video, background_path, caption_position, single_color, max_words, remove_punctuation, input_path, whisper_model).process()
 
@@ -1094,7 +1215,6 @@ def start_process(file_name, processes_status_dict, video_queue: multiprocessing
                     audio_codec="aac",
                     fps=output_video.fps,
                     threads=output_threads,
-                    verbose=False,
                     logger=None
                 )
                 break  # Exit the loop if saving is successful
@@ -1130,6 +1250,7 @@ def start_process(file_name, processes_status_dict, video_queue: multiprocessing
                 max_words=max_words,
                 remove_punctuation=remove_punctuation,
                 resolution=config.FULL_RESOLUTION,
+                **(render_options or {}),
             )
         except Exception as e:
             logging.error(f"ERROR Saving: {file_name}: {e}")
@@ -1137,9 +1258,7 @@ def start_process(file_name, processes_status_dict, video_queue: multiprocessing
 
     # Log the runtime of the processing
     logging.info(f"Runtime: {round(time.time() - start_time, 2)} - {file_name}")
-    
-    # Mark the process as finished in the status dictionary
-    processes_status_dict[process_identifier] = True
+    return output_dir
 
 
 def delete_temp_folder():

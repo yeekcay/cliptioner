@@ -1,9 +1,9 @@
 ## Model settings
-MODEL_NAME = 'whisper-small.en'
 LANGUAGE = 'en'
 
 ## Processing settings
 MAX_NUMBER_OF_PROCESSES = 1 # The maximum number of videos which can be processed simultaneously
+MAX_RENDER_WORKERS = 2 # Parallel ffmpeg clip encodes in extract mode (consumer NVENC supports 3-8 concurrent sessions)
 NUM_THREADS = 8 # The number of threads used to save the editted video (reduce if using GPU encoding)
 
 ## GPU Encoding Settings
@@ -26,7 +26,17 @@ MAX_CAPTION_DURATION = 2.5 # Max caption duration in seconds (0 = disabled). Cap
 FULL_RESOLUTION = (1080, 1920) # Resolution of the outputted video (width, height) in pixels
 PERCENT_MAIN_CLIP = 40 # Percentage of output video height which is the main video (not the background video)
 MAX_WORDS_PER_CAPTION = 3  # Maximum number of words to show in a single caption (lower = faster, more frequent captions)
+MAX_CHARS_PER_CAPTION = 22  # Soft character-width limit per caption (0 = disabled; keeps vertical captions from wrapping awkwardly)
+BREAK_ON_SENTENCE_END = True  # End a caption group after . ? ! instead of merging two sentences into one caption
+WORD_HIGHLIGHT = True  # Highlight the actively spoken word inside each caption group (pure ASS, zero extra render cost)
+WORD_HIGHLIGHT_COLOR = '#FFD700'  # Active word highlight color in single-color mode
 REMOVE_PUNCTUATION = True  # Remove commas, periods, and other punctuation from captions (cleaner look)
+
+## Smart crop (optional): keep faces / the active speaker in frame instead of a plain center crop
+SMART_CROP = False  # Default for --smart-crop (requires opencv-python-headless)
+SMART_CROP_SAMPLE_FPS = 4.0  # Frames per second analysed for face detection
+SMART_CROP_MIN_SHOT = 1.5  # Minimum seconds between crop "cuts" (prevents jittery switching)
+SMART_CROP_MAX_SHOTS = 400  # Upper bound on crop changes per video/clip (keeps the ffmpeg command line short)
 
 ## Caption position percentages (from top of video, 0-100)
 CAPTION_POSITION_TOP = 30      # Position when using --caption-position top
@@ -64,18 +74,18 @@ if getattr(sys, 'frozen', False):
     INPUT_VIDEOS_DIR = os.path.join(_APP_DATA, 'INPUT_VIDEOS')
     OUTPUT_VIDEOS_DIR = os.path.join(_APP_DATA, 'OUTPUT_VIDEOS')
     BACKGROUND_VIDEOS_DIR = os.path.join(_APP_DATA, 'BACKGROUND_VIDEOS')
-    FONTS_DIR = os.path.join(os.path.dirname(sys.executable), 'FONTS')
+    FONTS_DIR = os.path.join(os.path.dirname(sys.executable), 'fonts')
     TRANSCRIPTIONS_DIR = os.path.join(_APP_DATA, 'TRANSCRIPTIONS')
 else:
     INPUT_VIDEOS_DIR = 'INPUT_VIDEOS'
     OUTPUT_VIDEOS_DIR = 'OUTPUT_VIDEOS'
     BACKGROUND_VIDEOS_DIR = 'BACKGROUND_VIDEOS'
-    FONTS_DIR = 'FONTS'
+    FONTS_DIR = 'fonts'
     TRANSCRIPTIONS_DIR = 'TRANSCRIPTIONS'
 
 ## WhisperX Settings
 USE_WHISPERX = True  # Set to False to use legacy whisper-timestamped (fallback)
-WHISPERX_MODEL = 'large-v3'  # Options: 'tiny', 'base', 'small', 'medium', 'large-v2', 'large-v3'
+WHISPERX_MODEL = 'large-v3'  # Options: 'tiny', 'base', 'small', 'medium', 'large-v2', 'large-v3', 'large-v3-turbo'
 COMPUTE_TYPE = 'float16'  # Options: 'float32' (CPU), 'float16' (GPU), 'int8' (GPU, lower quality but faster)
 BATCH_SIZE = 16  # Reduce if running out of GPU memory (try 8, 4, or 2)
 
@@ -93,7 +103,10 @@ HUGGINGFACE_TOKEN = os.getenv("HUGGINGFACE_TOKEN")  # Get from .env file
 SHOW_SPEAKER_LABELS = False  # Show "[Speaker 1]:" prefix in captions (set to True for debugging)
 MIN_SPEAKERS = None  # Let the model automatically determine the minimum (more flexible)
 MAX_SPEAKERS = 5  # Maximum number of speakers (increased to allow 3+ speakers)
-SPEAKER_DOMINANCE_THRESHOLD = 1.0  # If a speaker has >= 60% of words, use them instead of first speaker (0.0-1.0)
+SPEAKER_MERGE_SIMILARITY = 0.75  # Cosine similarity above which two speaker clusters are merged as the same voice (fixes "3rd color" for one person)
+SPEAKER_DOMINANCE_THRESHOLD = 0.5  # Color a caption by the majority speaker when they hold >= this share of its words (protects against a single mislabeled word recoloring a caption)
+DIARIZE_BANDPASS = True  # Apply lightweight 80Hz-7.5kHz voice band-pass filter before pyannote (reduces game/music rumble)
+NORMALIZE_SPEAKER_IDS = True  # Renumber SPEAKER_00..N by descending speaking share so primary speaker is always SPEAKER_00
 
 ## Speaker Color Mapping (used when ENABLE_DIARIZATION = True)
 SPEAKER_COLORS = {
@@ -120,6 +133,7 @@ LLM_MODEL = 'llama3.1:8b'  # Ollama model for clip extraction
 LLM_MAX_CLIPS = 10  # Maximum number of clips to extract
 LLM_MIN_CLIP_DURATION = 30.0  # Minimum clip duration in seconds
 LLM_MAX_CLIP_DURATION = 180.0  # Maximum clip duration in seconds
+LLM_NUM_CTX = 16384  # Ollama context window (tokens). Ollama's small default silently truncates long transcript chunks
 
 ## OpenRouter API Settings (Alternative to Ollama - Cloud-based LLM)
 USE_OPENROUTER = False  # Set to True to use OpenRouter instead of Ollama

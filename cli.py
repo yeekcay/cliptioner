@@ -5,10 +5,9 @@ Commands:
     extract     Extract interesting clips from a long video using an LLM.
 """
 
+import json
 import logging
-import multiprocessing
 import os
-import sys
 import time
 from typing import Optional
 
@@ -33,14 +32,14 @@ from config import (
     LLM_MODEL,
     MAX_NUMBER_OF_PROCESSES,
     MAX_WORDS_PER_CAPTION,
-    MODEL_NAME,
-    OPENROUTER_API_KEY,
     OPENROUTER_MODEL,
     OUTPUT_VIDEOS_DIR,
+    SMART_CROP,
     USE_OPENROUTER,
     WHISPERX_MODEL,
+    WORD_HIGHLIGHT,
 )
-from main import start_process, delete_temp_folder, VideoCreation
+from main import start_process, apply_config_overrides, VideoCreation
 from modules.captioner.ffmpeg_renderer import render as render_ffmpeg
 from modules.captioner.ffmpeg_renderer import render_clip as render_clip_ffmpeg
 from modules.captioner.ffmpeg_renderer import mix_bg_audio_over_video
@@ -50,29 +49,7 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(
 
 app = typer.Typer(help='Cliptioner - AI video captioning and clip extraction')
 
-
-def _clone_respository():
-    """Clone the Whisper model from HuggingFace if not present."""
-    import subprocess
-
-    git_version = subprocess.run(['git', '--version'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    if git_version.returncode != 0:
-        raise Exception('Git is not installed. Git is required to download the model.')
-
-    git_lfs_version = subprocess.run(['git', 'lfs', 'version'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    if git_lfs_version.returncode != 0:
-        raise Exception('Git LFS is not installed. LFS is required to download the model.')
-
-    repo_url = f'https://huggingface.co/openai/{MODEL_NAME}'
-    if getattr(sys, 'frozen', False):
-        clone_dir = os.path.join(os.path.expanduser('~'), 'Cliptioner', 'models')
-        os.makedirs(clone_dir, exist_ok=True)
-        target = os.path.join(clone_dir, MODEL_NAME)
-    else:
-        target = MODEL_NAME
-    logging.info(f'Cloning {repo_url}')
-    subprocess.run(['git', 'clone', repo_url, target], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
-    logging.info(f'Cloned {repo_url}')
+VIDEO_EXTENSIONS = ('.mp4', '.mov', '.avi', '.mkv', '.webm')
 
 
 def _resolve_input(input_path: Optional[str]) -> list:
@@ -80,8 +57,7 @@ def _resolve_input(input_path: Optional[str]) -> list:
     if input_path:
         if os.path.isdir(input_path):
             files = os.listdir(input_path)
-            valid_extensions = ('.mp4', '.mov', '.avi', '.mkv')
-            video_paths = [os.path.join(input_path, f) for f in files if f.lower().endswith(valid_extensions)]
+            video_paths = [os.path.join(input_path, f) for f in files if f.lower().endswith(VIDEO_EXTENSIONS)]
             if not video_paths:
                 raise typer.BadParameter(f'No video files found in directory: {input_path}')
             return video_paths
@@ -95,45 +71,127 @@ def _resolve_input(input_path: Optional[str]) -> list:
     if not os.path.exists(INPUT_VIDEOS_DIR):
         raise typer.BadParameter(f'No --input provided and default folder {INPUT_VIDEOS_DIR} does not exist')
 
-    return os.listdir(INPUT_VIDEOS_DIR)
+    return [f for f in os.listdir(INPUT_VIDEOS_DIR) if f.lower().endswith(VIDEO_EXTENSIONS)]
 
 
-def _process_queue(video_names: list, background: Optional[str], caption_position: Optional[str], output: Optional[str], single_color: bool, max_words: int, no_punctuation: bool, whisper_model: Optional[str] = None):
-    """Run the main pipeline over a list of video files."""
-    manager = multiprocessing.Manager()
-    processes_status_dict = manager.dict()
-    video_queue = multiprocessing.Queue()
+def _build_config_overrides(diarize: bool, min_speakers: Optional[int], max_speakers: Optional[int], orientation: str,
+                            speaker_colors: Optional[str], audio_mode: str, audio_transition: str,
+                            audio_transition_duration: float, bg_volume: float, bg_loop: bool) -> dict:
+    """Collect CLI flags that override config.py values."""
+    overrides = {
+        'ENABLE_DIARIZATION': diarize,
+        'FULL_RESOLUTION': (1920, 1080) if orientation == 'horizontal' else (1080, 1920),
+        'AUDIO_MODE': audio_mode,
+        'AUDIO_TRANSITION': audio_transition,
+        'AUDIO_TRANSITION_DURATION': audio_transition_duration,
+        'BACKGROUND_AUDIO_VOLUME': bg_volume,
+        'BACKGROUND_AUDIO_LOOP': bg_loop,
+    }
+    if min_speakers is not None:
+        overrides['MIN_SPEAKERS'] = min_speakers
+    if max_speakers is not None:
+        overrides['MAX_SPEAKERS'] = max_speakers
+    if speaker_colors:
+        try:
+            colors = json.loads(speaker_colors)
+            overrides['SPEAKER_COLORS'] = colors
+            logging.info(f'Custom speaker colors: {colors}')
+        except Exception as e:
+            logging.warning(f'Failed to parse speaker_colors: {e}')
+    return overrides
 
-    for name in video_names:
-        video_queue.put(name)
 
+def _parse_bg_paths(bg_audio_paths: Optional[str]) -> list:
+    return [p.strip() for p in bg_audio_paths.split(',') if p.strip()] if bg_audio_paths else []
+
+
+def _unique_output_path(output_dir: str, filename: str, reserved: set = None) -> tuple:
+    """Return a unique (filename, full_path) inside output_dir, avoiding collisions."""
+    base, ext = os.path.splitext(filename)
+    candidate_name = filename
+    candidate_path = os.path.join(output_dir, candidate_name)
+    counter = 2
+    while os.path.exists(candidate_path) or (reserved is not None and candidate_path in reserved):
+        candidate_name = f'{base}_{counter}{ext}'
+        candidate_path = os.path.join(output_dir, candidate_name)
+        counter += 1
+    if reserved is not None:
+        reserved.add(candidate_path)
+    return candidate_name, candidate_path
+
+
+def _concat_and_mix_clips(captioned_clips: list, output: str, bg_paths: list, bg_volume: float, bg_loop: bool) -> None:
+    """Concatenate captioned clips into one video, optionally mix bg audio, and clean up intermediates."""
+    if len(captioned_clips) <= 1:
+        return
+    logging.info('Concatenating captioned clips into one video...')
+    try:
+        import subprocess as _sp
+        import shutil as _shutil
+        ffmpeg_exe = _shutil.which('ffmpeg') or 'ffmpeg'
+        concat_path = os.path.join(output, 'all_clips_captioned_combined.mp4')
+        list_file = os.path.join(output, '.concat_captioned_list.txt')
+        with open(list_file, 'w', encoding='utf-8') as f:
+            for p in captioned_clips:
+                print(f"file '{os.path.abspath(p).replace(os.sep, '/')}'", file=f)
+        _sp.run(
+            [ffmpeg_exe, '-y', '-f', 'concat', '-safe', '0', '-i', list_file,
+             '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', concat_path],
+            stdout=_sp.PIPE, stderr=_sp.PIPE, check=True, text=True,
+            stdin=_sp.DEVNULL, creationflags=getattr(_sp, 'CREATE_NO_WINDOW', 0)
+        )
+        os.remove(list_file)
+        logging.info(f'✅ Concatenated captioned video saved: {concat_path}')
+
+        if bg_paths:
+            final_path = os.path.join(output, 'all_clips_final.mp4')
+            mix_bg_audio_over_video(concat_path, final_path, bg_paths, bg_volume, bg_loop)
+            try:
+                os.remove(concat_path)
+            except OSError:
+                pass
+            logging.info(f'✅ Final video with bg audio: {final_path}')
+
+        cleaned = 0
+        for clip_file in captioned_clips:
+            try:
+                os.remove(clip_file)
+                cleaned += 1
+            except OSError as e:
+                logging.warning(f'Failed to remove {clip_file}: {e}')
+        logging.info(f'🧹 Cleaned up {cleaned}/{len(captioned_clips)} individual clip files')
+    except Exception as e:
+        logging.error(f'Failed to concatenate captioned clips: {e}')
+
+
+def _process_queue(video_names: list, process_options: dict, overrides: dict):
+    """Run the caption pipeline over a list of video files."""
     os.makedirs(INPUT_VIDEOS_DIR, exist_ok=True)
     os.makedirs(OUTPUT_VIDEOS_DIR, exist_ok=True)
-
-    processes = {}
-    num_active_processes = 0
     logging.info('STARTED')
 
-    while (video_queue.qsize() != 0) or (len(processes) != 0):
-        if (num_active_processes < MAX_NUMBER_OF_PROCESSES) and (video_queue.qsize() > 0):
-            file_name = video_queue.get()
-            p = multiprocessing.Process(
-                target=start_process,
-                args=(file_name, processes_status_dict, video_queue, background, caption_position, output, single_color, max_words, no_punctuation, whisper_model),
-            )
-            p.start()
-            processes[p.pid] = p
-            num_active_processes += 1
+    failures = 0
+    if MAX_NUMBER_OF_PROCESSES <= 1 or len(video_names) <= 1:
+        for name in video_names:
+            try:
+                start_process(name, **process_options)
+            except Exception as e:
+                failures += 1
+                logging.error(f'Failed to process {name}: {e}')
+    else:
+        from concurrent.futures import ProcessPoolExecutor, as_completed
+        with ProcessPoolExecutor(max_workers=MAX_NUMBER_OF_PROCESSES, initializer=apply_config_overrides, initargs=(overrides,)) as executor:
+            futures = {executor.submit(start_process, name, **process_options): name for name in video_names}
+            for future in as_completed(futures):
+                try:
+                    future.result()
+                except Exception as e:
+                    failures += 1
+                    logging.error(f'Failed to process {futures[future]}: {e}')
 
-        for pid, complete in list(processes_status_dict.items()):
-            if complete:
-                processes[pid].join()
-                del processes[pid]
-                del processes_status_dict[pid]
-                num_active_processes -= 1
-
-    delete_temp_folder()
-    logging.info('MAIN PROCESS COMPLETE')
+    logging.info(f'MAIN PROCESS COMPLETE ({len(video_names) - failures}/{len(video_names)} succeeded)')
+    if failures:
+        raise typer.Exit(code=1)
 
 
 @app.command()
@@ -145,43 +203,67 @@ def process(
     single_color: bool = typer.Option(False, '--single-color', '-s', help='Use one color for all captions.'),
     max_words: int = typer.Option(MAX_WORDS_PER_CAPTION, '--max-words', '-w', help='Maximum words per caption.'),
     no_punctuation: bool = typer.Option(False, '--no-punctuation', help='Remove punctuation from captions.'),
+    word_highlight: bool = typer.Option(WORD_HIGHLIGHT, '--word-highlight/--no-word-highlight', help='Highlight the actively spoken word inside each caption.'),
     whisper_model: str = typer.Option(WHISPERX_MODEL, '--whisper-model', help='WhisperX model for transcription.'),
     diarize: bool = typer.Option(ENABLE_DIARIZATION, '--diarize/--no-diarize', help='Enable speaker diarization (requires HuggingFace token).'),
     min_speakers: Optional[int] = typer.Option(None, '--min-speakers', help='Minimum number of speakers for diarization. Forces pyannote to find at least this many.'),
     max_speakers: Optional[int] = typer.Option(None, '--max-speakers', help='Maximum number of speakers for diarization. Forces pyannote to cluster into at most this many.'),
     orientation: str = typer.Option('vertical', '--orientation', help='Video orientation: vertical (1080x1920) or horizontal (1920x1080).'),
     speaker_colors: Optional[str] = typer.Option(None, '--speaker-colors', help='Custom speaker colors as JSON: {"SPEAKER_00":"#FF0000","SPEAKER_01":"#00FF00"}'),
+    smart_crop: bool = typer.Option(SMART_CROP, '--smart-crop/--no-smart-crop', help='Keep faces / the active speaker in frame when cropping (requires opencv-python-headless). Default: off'),
+    intro_audio: Optional[str] = typer.Option(None, '--intro-audio', help='Path to audio file played at the beginning of the video.'),
+    outro_audio: Optional[str] = typer.Option(None, '--outro-audio', help='Path to audio file played at the end of the video.'),
+    bg_audio: Optional[str] = typer.Option(None, '--bg-audio', help='Path to background audio file played at reduced volume.'),
+    bg_audio_paths: Optional[str] = typer.Option(None, '--bg-audio-paths', help='Comma-separated list of background audio files played sequentially.'),
+    bg_volume: float = typer.Option(BACKGROUND_AUDIO_VOLUME, '--bg-volume', help='Background audio volume (0.0-1.0). Default: 0.15'),
+    bg_loop: bool = typer.Option(BACKGROUND_AUDIO_LOOP, '--bg-loop/--no-bg-loop', help='Loop background audio sequence if it runs out. Default: enabled'),
+    audio_mode: str = typer.Option(AUDIO_MODE, '--audio-mode', help='Audio overlay mode: overlap or extend. Default: overlap'),
+    audio_transition: str = typer.Option(AUDIO_TRANSITION, '--audio-transition', help='Transition effect for extend mode. Default: slideleft'),
+    audio_transition_duration: float = typer.Option(AUDIO_TRANSITION_DURATION, '--audio-transition-duration', help='Transition duration in seconds for extend mode. Default: 0.5'),
+    custom_caption_text: Optional[str] = typer.Option(None, '--custom-caption-text', help='Custom text to show at the beginning of the video.'),
+    custom_caption_duration: float = typer.Option(3.0, '--custom-caption-duration', help='How long the custom caption stays on screen (seconds). Default: 3.0'),
+    custom_caption_position: str = typer.Option('center', '--custom-caption-position', help='Position for custom caption: top, center, bottom. Default: center'),
+    custom_caption_color: str = typer.Option('#FFFFFF', '--custom-caption-color', help='Text color for custom caption (hex). Default: #FFFFFF'),
+    custom_caption_font_size: int = typer.Option(80, '--custom-caption-font-size', help='Font size for custom caption. Default: 80'),
 ):
     """Add captions to one or more videos."""
-    import config as _cfg
-    _cfg.ENABLE_DIARIZATION = diarize
-    if min_speakers is not None:
-        _cfg.MIN_SPEAKERS = min_speakers
-    if max_speakers is not None:
-        _cfg.MAX_SPEAKERS = max_speakers
-    if orientation == 'horizontal':
-        _cfg.FULL_RESOLUTION = (1920, 1080)
-    else:
-        _cfg.FULL_RESOLUTION = (1080, 1920)
-    if speaker_colors:
-        try:
-            import json as _json
-            colors = _json.loads(speaker_colors)
-            _cfg.SPEAKER_COLORS.update(colors)
-            logging.info(f'Custom speaker colors: {colors}')
-        except Exception as e:
-            logging.warning(f'Failed to parse speaker_colors: {e}')
-    if getattr(sys, 'frozen', False):
-        _model_path = os.path.join(os.path.expanduser('~'), 'Cliptioner', 'models', MODEL_NAME)
-    else:
-        _model_path = MODEL_NAME
-    if not os.path.exists(_model_path):
-        logging.warning(f'Model {MODEL_NAME} not found.')
-        logging.info('Downloading model...')
-        _clone_respository()
+    overrides = _build_config_overrides(diarize, min_speakers, max_speakers, orientation, speaker_colors,
+                                        audio_mode, audio_transition, audio_transition_duration, bg_volume, bg_loop)
+    apply_config_overrides(overrides)
+
+    custom_caption = None
+    if custom_caption_text:
+        custom_caption = {
+            'text': custom_caption_text,
+            'duration': custom_caption_duration,
+            'position': custom_caption_position,
+            'color': custom_caption_color,
+            'font_size': custom_caption_font_size,
+        }
+
+    process_options = {
+        'background_path': background,
+        'caption_position': caption_position,
+        'output_folder': output,
+        'single_color': single_color,
+        'max_words': max_words,
+        'remove_punctuation': no_punctuation,
+        'whisper_model': whisper_model,
+        'render_options': {
+            'intro_audio': intro_audio,
+            'outro_audio': outro_audio,
+            'bg_audio': bg_audio,
+            'bg_audio_paths': _parse_bg_paths(bg_audio_paths) or None,
+            'bg_volume': bg_volume,
+            'bg_loop': bg_loop,
+            'custom_caption': custom_caption,
+            'smart_crop': smart_crop,
+            'word_highlight': word_highlight,
+        },
+    }
 
     video_names = _resolve_input(input)
-    _process_queue(video_names, background, caption_position, output, single_color, max_words, no_punctuation, whisper_model)
+    _process_queue(video_names, process_options, overrides)
 
 
 @app.command()
@@ -204,6 +286,7 @@ def extract(
     single_color: bool = typer.Option(False, '--single-color', help='Use one color for captions.'),
     max_words: int = typer.Option(MAX_WORDS_PER_CAPTION, '--max-words', help='Maximum words per caption.'),
     no_punctuation: bool = typer.Option(False, '--no-punctuation', help='Remove punctuation from captions.'),
+    word_highlight: bool = typer.Option(WORD_HIGHLIGHT, '--word-highlight/--no-word-highlight', help='Highlight the actively spoken word inside each caption.'),
     skip_first_seconds: float = typer.Option(30.0, '--skip-first-seconds', help='Filter clips starting before this many seconds (only for videos > 60s). Set 0 to disable.'),
     diarize: bool = typer.Option(ENABLE_DIARIZATION, '--diarize/--no-diarize', help='Enable speaker diarization (requires HuggingFace token).'),
     min_speakers: Optional[int] = typer.Option(None, '--min-speakers', help='Minimum number of speakers for diarization. Forces pyannote to find at least this many.'),
@@ -228,36 +311,20 @@ def extract(
     custom_caption_use_title: bool = typer.Option(False, '--custom-caption-use-title', help='Use the LLM-generated clip title as the custom intro caption text for each clip.'),
     avoid_previous_clips: bool = typer.Option(False, '--avoid-previous-clips', help='Tell the LLM to avoid clips found in previous runs for this video.'),
     eliminate_previous_clips: bool = typer.Option(False, '--eliminate-previous-clips', help='Programmatically remove clips that overlap with previously found clips.'),
+    smart_crop: bool = typer.Option(SMART_CROP, '--smart-crop/--no-smart-crop', help='Keep faces / the active speaker in frame when cropping (requires opencv-python-headless). Default: off'),
 ):
     """Extract interesting clips from a long video using an LLM."""
     import config as _cfg
-    _cfg.ENABLE_DIARIZATION = diarize
-    if min_speakers is not None:
-        _cfg.MIN_SPEAKERS = min_speakers
-    if max_speakers is not None:
-        _cfg.MAX_SPEAKERS = max_speakers
-    _cfg.INTRO_AUDIO_PATH = intro_audio
-    _cfg.OUTRO_AUDIO_PATH = outro_audio
-    _cfg.BACKGROUND_AUDIO_PATH = bg_audio
+    overrides = _build_config_overrides(diarize, min_speakers, max_speakers, orientation, speaker_colors,
+                                        audio_mode, audio_transition, audio_transition_duration, bg_volume, bg_loop)
+    overrides.update({
+        'INTRO_AUDIO_PATH': intro_audio,
+        'OUTRO_AUDIO_PATH': outro_audio,
+        'BACKGROUND_AUDIO_PATH': bg_audio,
+    })
     if bg_audio_paths:
-        _cfg.BACKGROUND_AUDIO_PATHS = [p.strip() for p in bg_audio_paths.split(',') if p.strip()]
-    _cfg.BACKGROUND_AUDIO_VOLUME = bg_volume
-    _cfg.BACKGROUND_AUDIO_LOOP = bg_loop
-    _cfg.AUDIO_MODE = audio_mode
-    _cfg.AUDIO_TRANSITION = audio_transition
-    _cfg.AUDIO_TRANSITION_DURATION = audio_transition_duration
-    if orientation == 'horizontal':
-        _cfg.FULL_RESOLUTION = (1920, 1080)
-    else:
-        _cfg.FULL_RESOLUTION = (1080, 1920)
-    if speaker_colors:
-        try:
-            import json as _json
-            colors = _json.loads(speaker_colors)
-            _cfg.SPEAKER_COLORS.update(colors)
-            logging.info(f'Custom speaker colors: {colors}')
-        except Exception as e:
-            logging.warning(f'Failed to parse speaker_colors: {e}')
+        overrides['BACKGROUND_AUDIO_PATHS'] = _parse_bg_paths(bg_audio_paths)
+    apply_config_overrides(overrides)
     logging.info('=' * 60)
     logging.info('LLM CLIP EXTRACTION MODE')
     logging.info('=' * 60)
@@ -298,7 +365,7 @@ def extract(
     logging.info(f'✅ Transcription complete: {transcribe_time:.1f}s ({transcribe_time/60:.1f} min).')
 
     use_openrouter = use_openrouter or USE_OPENROUTER
-    openrouter_key = openrouter_key or OPENROUTER_API_KEY
+    openrouter_key = openrouter_key or os.getenv('OPENROUTER_API_KEY') or _cfg.OPENROUTER_API_KEY
     openrouter_model = openrouter_model or OPENROUTER_MODEL
 
     extractor = LLMClipExtractor(
@@ -341,41 +408,32 @@ def extract(
         logging.info('=' * 60)
         
         caption_start = time.time()
-        captioned_clips = []
-        
+        reserved_paths = set()
+        tasks = []
         for idx, clip_info in enumerate(clips_info):
             start = clip_info['start']
             end = clip_info['end']
             title = clip_info.get('title', f'Clip_{idx+1}')
             title = title.replace(' ', '_').replace('/', '_')
             title = ''.join(c for c in title if c.isalnum() or c in ('_', '-'))
-            
-            logging.info(f'Rendering clip {idx+1}/{len(clips_info)}: {start:.1f}s - {end:.1f}s ({title})')
-            
+            output_filename, output_path = _unique_output_path(
+                output, f'clip_{idx+1:02d}_{title}_captioned.mp4', reserved_paths
+            )
+            clip_custom_caption = None
+            if custom_caption:
+                clip_custom_caption = dict(custom_caption)
+                if custom_caption.get('use_title'):
+                    clip_custom_caption['text'] = clip_info.get('title', f'Clip {idx+1}')
+            tasks.append((idx, start, end, title, output_filename, output_path, clip_custom_caption))
+
+        # When concatenating, skip bg audio per-clip (it will be mixed over the full video after concat)
+        per_clip_bg_audio = bg_audio if separate_clips else None
+        per_clip_bg_paths = _cfg.BACKGROUND_AUDIO_PATHS if (bg_audio_paths and separate_clips) else None
+
+        def _render_one_single_pass(task):
+            idx, start, end, title, output_filename, output_path, clip_custom_caption = task
+            logging.info(f'Rendering clip {idx+1}/{len(tasks)}: {start:.1f}s - {end:.1f}s ({title})')
             try:
-                output_filename = f'clip_{idx+1:02d}_{title}_captioned.mp4'
-                output_path = os.path.join(output, output_filename)
-                
-                # Avoid overwriting existing files
-                if os.path.exists(output_path):
-                    base = os.path.splitext(output_filename)[0]
-                    counter = 2
-                    while os.path.exists(os.path.join(output, f'{base}_{counter}.mp4')):
-                        counter += 1
-                    output_filename = f'{base}_{counter}.mp4'
-                    output_path = os.path.join(output, output_filename)
-                
-                # When concatenating, skip bg audio per-clip (it will be mixed over the full video after concat)
-                per_clip_bg_audio = bg_audio if separate_clips else None
-                per_clip_bg_paths = _cfg.BACKGROUND_AUDIO_PATHS if (bg_audio_paths and separate_clips) else None
-
-                # Build per-clip custom caption (use title if enabled)
-                clip_custom_caption = None
-                if custom_caption:
-                    clip_custom_caption = dict(custom_caption)
-                    if custom_caption.get('use_title'):
-                        clip_custom_caption['text'] = clip_info.get('title', f'Clip {idx+1}')
-
                 render_clip_ffmpeg(
                     input,
                     output_path,
@@ -394,63 +452,34 @@ def extract(
                     bg_volume=bg_volume,
                     bg_loop=bg_loop,
                     custom_caption=clip_custom_caption,
+                    smart_crop=smart_crop,
+                    word_highlight=word_highlight,
                 )
-
-                captioned_clips.append(output_path)
                 logging.info(f'✅ Saved: {output_filename}')
+                return output_path
             except Exception as e:
                 logging.error(f'Failed to render clip {idx+1}: {e}')
                 import traceback
                 traceback.print_exc()
-                continue
-        
+                return None
+
+        render_workers = max(1, min(getattr(config, 'MAX_RENDER_WORKERS', 2), len(tasks)))
+        if render_workers > 1:
+            from concurrent.futures import ThreadPoolExecutor
+            logging.info(f'Rendering {len(tasks)} clips in parallel ({render_workers} workers)...')
+            with ThreadPoolExecutor(max_workers=render_workers) as pool:
+                results = list(pool.map(_render_one_single_pass, tasks))
+        else:
+            results = [_render_one_single_pass(t) for t in tasks]
+        captioned_clips = [p for p in results if p]
+
         caption_time = time.time() - caption_start
         logging.info(f'✅ Captioning complete: {caption_time:.1f}s ({caption_time/60:.1f} min)')
-        
+
         # Concatenate captioned clips if not separate
         if not separate_clips and len(captioned_clips) > 1:
-            logging.info('Concatenating captioned clips into one video...')
-            try:
-                import subprocess as _sp
-                import shutil as _shutil
-                ffmpeg_exe = _shutil.which('ffmpeg') or 'ffmpeg'
-                concat_path = os.path.join(output, 'all_clips_captioned_combined.mp4')
-                list_file = os.path.join(output, '.concat_captioned_list.txt')
-                with open(list_file, 'w', encoding='utf-8') as f:
-                    for p in captioned_clips:
-                        print(f"file '{os.path.abspath(p).replace(os.sep, '/')}'", file=f)
-                _sp.run(
-                    [ffmpeg_exe, '-y', '-f', 'concat', '-safe', '0', '-i', list_file,
-                     '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', concat_path],
-                    stdout=_sp.PIPE, stderr=_sp.PIPE, check=True, text=True
-                )
-                os.remove(list_file)
-                logging.info(f'✅ Concatenated captioned video saved: {concat_path}')
-
-                # Mix bg audio over the full concatenated video
-                bg_paths = _cfg.BACKGROUND_AUDIO_PATHS if bg_audio_paths else ([bg_audio] if bg_audio else None)
-                if bg_paths:
-                    final_path = os.path.join(output, 'all_clips_final.mp4')
-                    mix_bg_audio_over_video(concat_path, final_path, bg_paths, bg_volume, bg_loop)
-                    try:
-                        os.remove(concat_path)
-                    except OSError:
-                        pass
-                    logging.info(f'✅ Final video with bg audio: {final_path}')
-                else:
-                    final_path = concat_path
-
-                # Clean up individual clips after successful concatenation
-                cleaned = 0
-                for clip_file in captioned_clips:
-                    try:
-                        os.remove(clip_file)
-                        cleaned += 1
-                    except OSError as e:
-                        logging.warning(f'Failed to remove {clip_file}: {e}')
-                logging.info(f'🧹 Cleaned up {cleaned}/{len(captioned_clips)} individual clip files')
-            except Exception as e:
-                logging.error(f'Failed to concatenate captioned clips: {e}')
+            bg_paths = _cfg.BACKGROUND_AUDIO_PATHS if bg_audio_paths else ([bg_audio] if bg_audio else None)
+            _concat_and_mix_clips(captioned_clips, output, bg_paths, bg_volume, bg_loop)
         
         total_time = time.time() - workflow_start
         logging.info('=' * 60)
@@ -473,6 +502,7 @@ def extract(
         skip_first_seconds=skip_first_seconds,
         avoid_previous_clips=avoid_previous_clips,
         eliminate_previous_clips=eliminate_previous_clips,
+        concatenate=not separate_clips and not (add_captions or custom_caption),
     )
     extraction_time = time.time() - extraction_start
     logging.info(f'✅ Extraction complete: {extraction_time:.1f}s ({extraction_time/60:.1f} min)')
@@ -487,11 +517,17 @@ def extract(
         logging.info('=' * 60)
 
         caption_start = time.time()
-        captioned_clips = []
+        reserved_paths = set()
+        raw_clips = [p for p in output_paths if not p.endswith('_combined.mp4')]
+        two_step_tasks = [
+            (clip_path, *_unique_output_path(output, os.path.splitext(os.path.basename(clip_path))[0] + '_captioned.mp4', reserved_paths))
+            for clip_path in raw_clips
+        ]
+        per_clip_bg_audio = bg_audio if separate_clips else None
+        per_clip_bg_paths = _cfg.BACKGROUND_AUDIO_PATHS if (bg_audio_paths and separate_clips) else None
 
-        for clip_path in output_paths:
-            if clip_path.endswith('_combined.mp4'):
-                continue
+        def _caption_one_two_step(task):
+            clip_path, output_filename, output_path = task
             try:
                 logging.info(f'Captioning: {os.path.basename(clip_path)}')
                 clip_vc = VideoCreation(
@@ -505,12 +541,9 @@ def extract(
                     whisper_model=whisper_model,
                 )
                 clip_transcription = clip_vc.get_transcription()
-
-                # If add_captions is off, suppress transcription captions (only custom caption)
                 if not add_captions:
                     clip_transcription = []
 
-                # Read clip title from saved transcription JSON for use_title mode
                 clip_custom_caption = None
                 if custom_caption:
                     clip_custom_caption = dict(custom_caption)
@@ -519,29 +552,12 @@ def extract(
                         trans_json = os.path.splitext(clip_path)[0] + '_transcription.json'
                         if os.path.exists(trans_json):
                             try:
-                                import json as _json
                                 with open(trans_json, 'r', encoding='utf-8') as f:
-                                    td = _json.load(f)
+                                    td = json.load(f)
                                 clip_title = td.get('title', '')
                             except Exception:
                                 pass
                         clip_custom_caption['text'] = clip_title or os.path.splitext(os.path.basename(clip_path))[0]
-
-                output_filename = os.path.splitext(os.path.basename(clip_path))[0] + '_captioned.mp4'
-                output_path = os.path.join(output, output_filename)
-                
-                # Avoid overwriting existing captioned files
-                if os.path.exists(output_path):
-                    base = os.path.splitext(output_filename)[0]
-                    counter = 2
-                    while os.path.exists(os.path.join(output, f'{base}_{counter}.mp4')):
-                        counter += 1
-                    output_filename = f'{base}_{counter}.mp4'
-                    output_path = os.path.join(output, output_filename)
-
-                # When concatenating, skip bg audio per-clip (it will be mixed over the full video after concat)
-                per_clip_bg_audio = bg_audio if separate_clips else None
-                per_clip_bg_paths = _cfg.BACKGROUND_AUDIO_PATHS if (bg_audio_paths and separate_clips) else None
 
                 render_ffmpeg(
                     clip_path,
@@ -559,70 +575,40 @@ def extract(
                     bg_volume=bg_volume,
                     bg_loop=bg_loop,
                     custom_caption=clip_custom_caption,
+                    smart_crop=smart_crop,
+                    word_highlight=word_highlight,
                 )
 
-                captioned_clips.append(output_path)
                 logging.info(f'✅ Saved: {output_filename}')
-
-                # Clean up raw clip after successful captioning (separate-files mode only)
                 if separate_clips and os.path.exists(clip_path):
                     try:
                         os.remove(clip_path)
                     except OSError:
                         pass
+                return output_path
             except Exception as e:
                 logging.error(f'Failed to caption {clip_path}: {e}')
                 import traceback
                 traceback.print_exc()
-                continue
+                return None
+
+        render_workers = max(1, min(getattr(config, 'MAX_RENDER_WORKERS', 2), len(two_step_tasks))) if two_step_tasks else 1
+        if render_workers > 1:
+            from concurrent.futures import ThreadPoolExecutor
+            logging.info(f'Captioning {len(two_step_tasks)} clips in parallel ({render_workers} workers)...')
+            with ThreadPoolExecutor(max_workers=render_workers) as pool:
+                results = list(pool.map(_caption_one_two_step, two_step_tasks))
+        else:
+            results = [_caption_one_two_step(t) for t in two_step_tasks]
+        captioned_clips = [p for p in results if p]
 
         caption_time = time.time() - caption_start
         logging.info(f'✅ Captioning complete: {caption_time:.1f}s ({caption_time/60:.1f} min)')
 
         # Concatenate captioned clips if not separate
         if not separate_clips and len(captioned_clips) > 1:
-            logging.info('Concatenating captioned clips into one video...')
-            try:
-                import subprocess as _sp
-                import shutil as _shutil
-                ffmpeg_exe = _shutil.which('ffmpeg') or 'ffmpeg'
-                concat_path = os.path.join(output, 'all_clips_captioned_combined.mp4')
-                list_file = os.path.join(output, '.concat_captioned_list.txt')
-                with open(list_file, 'w', encoding='utf-8') as f:
-                    for p in captioned_clips:
-                        print(f"file '{os.path.abspath(p).replace(os.sep, '/')}'", file=f)
-                _sp.run(
-                    [ffmpeg_exe, '-y', '-f', 'concat', '-safe', '0', '-i', list_file,
-                     '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', concat_path],
-                    stdout=_sp.PIPE, stderr=_sp.PIPE, check=True, text=True
-                )
-                os.remove(list_file)
-                logging.info(f'✅ Concatenated captioned video saved: {concat_path}')
-
-                # Mix bg audio over the full concatenated video
-                bg_paths = _cfg.BACKGROUND_AUDIO_PATHS if bg_audio_paths else ([bg_audio] if bg_audio else None)
-                if bg_paths:
-                    final_path = os.path.join(output, 'all_clips_final.mp4')
-                    mix_bg_audio_over_video(concat_path, final_path, bg_paths, bg_volume, bg_loop)
-                    try:
-                        os.remove(concat_path)
-                    except OSError:
-                        pass
-                    logging.info(f'✅ Final video with bg audio: {final_path}')
-                else:
-                    final_path = concat_path
-
-                # Clean up individual clips after successful concatenation
-                cleaned = 0
-                for clip_file in captioned_clips:
-                    try:
-                        os.remove(clip_file)
-                        cleaned += 1
-                    except OSError as e:
-                        logging.warning(f'Failed to remove {clip_file}: {e}')
-                logging.info(f'🧹 Cleaned up {cleaned}/{len(captioned_clips)} individual clip files')
-            except Exception as e:
-                logging.error(f'Failed to concatenate captioned clips: {e}')
+            bg_paths = _cfg.BACKGROUND_AUDIO_PATHS if bg_audio_paths else ([bg_audio] if bg_audio else None)
+            _concat_and_mix_clips(captioned_clips, output, bg_paths, bg_volume, bg_loop)
 
         total_time = time.time() - workflow_start
         logging.info('=' * 60)

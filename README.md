@@ -1,267 +1,219 @@
-# Cliptioner
+<p align="center">
+  <img src="branding/app-icon-256.png" alt="Cliptioner Logo" width="96" height="96">
+</p>
 
-AI-powered video captioning and clip extraction tool. Burn-in word-level captions with WhisperX, or extract highlights from long videos using LLM analysis. Includes a web UI and CLI.
+<h1 align="center">Cliptioner</h1>
+
+<p align="center">
+  <strong>Turn long videos into captioned, vertical clips — automatically.</strong><br>
+  Word-accurate captions with active-word highlighting, speaker colors, face-tracking smart crop, and AI highlight extraction. Runs locally on your PC.
+</p>
+
+<p align="center">
+  <a href="https://github.com/yeekcay/cliptioner/releases"><img src="https://img.shields.io/github/v/release/yeekcay/cliptioner?style=flat-square&label=release&color=005fb8" alt="Release"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D4?style=flat-square" alt="Platform: Windows 10/11">
+  <img src="https://img.shields.io/badge/python-3.12%2B-3776AB?style=flat-square" alt="Python 3.12+">
+  <img src="https://img.shields.io/badge/GPU-CUDA%20%2F%20NVENC-76B900?style=flat-square" alt="NVIDIA CUDA / NVENC">
+  <a href="LICENSE.md"><img src="https://img.shields.io/badge/license-CC%20BY--NC--SA%204.0-lightgrey?style=flat-square" alt="License"></a>
+</p>
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#ai-options">AI Options</a> ·
+  <a href="#cli">CLI</a> ·
+  <a href="docs/ARCHITECTURE.md">Architecture</a>
+</p>
+
+<p align="center">
+  <img src="branding/banner.png" alt="Cliptioner" width="760">
+</p>
+
+---
 
 ## Features
 
-- **WhisperX transcription** with word-level timestamps and speaker diarization (pyannote)
-- **ffmpeg-based caption rendering** with ASS subtitles, GPU (NVENC) + CPU fallback
-- **LLM clip extraction** via Ollama (local) or OpenRouter (cloud)
-- **Single-pass mode** — extract + caption clips in one ffmpeg call (~40% faster)
-- **Speaker diarization** with customizable per-speaker caption colors
-- **Audio overlays** — intro swooshes, background music, outro transitions
-- **Clip history** — avoid or eliminate previously found clips across runs
-- **Boundary snapping** — clip start/end snapped to sentence boundaries to avoid mid-sentence cuts
-- **Web UI** with real-time log streaming and all workflow options
-- **CLI** for batch processing and scripting
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>Word-Perfect Captions</h3>
+      <ul>
+        <li><strong>WhisperX</strong> forced alignment (<code>large-v3</code>, <code>large-v3-turbo</code>, and lighter models) with automatic caching</li>
+        <li><strong>Active-word highlighting</strong> — Shorts/Reels-style spoken-word pop rendered in pure ASS at zero extra encode cost</li>
+        <li><strong>Smart line breaking</strong> on sentence boundaries, pauses, word count, and character width with zero overlapping captions</li>
+      </ul>
+    </td>
+    <td width="50%" valign="top">
+      <h3>AI Clip Extraction</h3>
+      <ul>
+        <li><strong>Local &amp; private</strong> with <a href="https://ollama.com">Ollama</a>, or <strong>cloud models</strong> via <a href="https://openrouter.ai">OpenRouter</a> (parallel chunk analysis)</li>
+        <li>Snaps cuts to natural phrase/sentence boundaries, merges cross-chunk clips, and ranks highlights</li>
+        <li>Tracks clip history per video so re-runs never repeat moments you already extracted</li>
+      </ul>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>Speaker Colors &amp; Smart Crop</h3>
+      <ul>
+        <li>Optional <strong>pyannote</strong> diarization with voice band-pass filtering, embedding cluster merging, and automatic speaker cleanup</li>
+        <li>Consistent speaker numbering (Speaker 1 = primary speaker) with customizable colors</li>
+        <li><strong>Single-pass Smart Crop</strong> detects faces, camera cuts, and mouth motion to keep the active speaker framed in 9:16</li>
+      </ul>
+    </td>
+    <td width="50%" valign="top">
+      <h3>Fast FFmpeg Pipeline</h3>
+      <ul>
+        <li><strong>Single-pass parallel rendering</strong> — seek, crop, burn ASS captions, and mix audio in one FFmpeg call per clip</li>
+        <li><strong>NVIDIA NVENC</strong> hardware encoding with automatic CPU (<code>libx264</code>) fallback</li>
+        <li>Intro/outro SFX, sequential or looped background music, and <code>xfade</code> extend transitions</li>
+      </ul>
+    </td>
+  </tr>
+</table>
 
-## Prerequisites
+---
 
-### System Requirements
+## Screenshots
 
-- **Python 3.12+**
-- **NVIDIA GPU** with CUDA 12.6+ (for WhisperX transcription + NVENC encoding)
-- **ffmpeg 6.0+** (system install recommended)
+<table>
+  <tr>
+    <td><img src="docs/screenshots/start-light.png" alt="Start page (Light)"></td>
+    <td><img src="docs/screenshots/clips-dark.png" alt="AI clips settings (Dark)"></td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/video-light.png" alt="Video settings (Light)"></td>
+    <td><img src="docs/screenshots/settings-dark.png" alt="Settings and system check (Dark)"></td>
+  </tr>
+</table>
 
-### External Dependencies
+---
 
-#### 1. ffmpeg
+## Install
 
-Install ffmpeg system-wide. On Windows, use [Chocolatey](https://chocolatey.org):
+### Windows Installer *(recommended)*
 
-```bash
-choco install ffmpeg
-```
+Download **`Cliptioner_Setup_*.exe`** from the [latest release](https://github.com/yeekcay/cliptioner/releases) and run it.
 
-On Linux: `sudo apt install ffmpeg`  
-On macOS: `brew install ffmpeg`
+- **Lightweight download** — on first launch, Cliptioner automatically sets up Python 3.12, PyTorch (CUDA on NVIDIA GPUs, CPU otherwise), WhisperX, and FFmpeg in one step.
+- **No admin rights needed** — installs to `%LOCALAPPDATA%\Programs\Cliptioner` with Start Menu and optional Desktop shortcuts.
+- **Optional Ollama** — offered automatically via `winget` for local AI clip picking.
 
-Verify: `ffmpeg -version` should show 6.0 or higher.
+### Run from Source
 
-#### 2. HuggingFace Token (for speaker diarization)
-
-The app uses [pyannote/speaker-diarization-community-1](https://hf.co/pyannote/speaker-diarization-community-1) for speaker diarization. This is a **gated model** — you must:
-
-1. Create a free [HuggingFace account](https://huggingface.co/join)
-2. Go to [pyannote/speaker-diarization-community-1](https://hf.co/pyannote/speaker-diarization-community-1) and accept the model conditions
-3. Generate an access token at [Settings → Access Tokens](https://huggingface.co/settings/tokens) (use a **Read** token)
-4. Put the token in your `.env` file (see setup below)
-
-#### 3. Ollama (for local LLM clip extraction)
-
-[Ollama](https://ollama.com) runs LLMs locally for clip extraction. Install it from [ollama.com](https://ollama.com/download).
-
-After installing, pull a model:
-
-```bash
-# Recommended: fast and capable
-ollama pull llama3.1:8b
-
-# Alternatives (larger, slower):
-ollama pull qwen3:8b
-ollama pull deepseek-r1:14b
-```
-
-The app automatically starts Ollama if it's not running. Default model is `llama3.1:8b` — change it in `config.py` or via `--llm-model` / the UI dropdown.
-
-#### 4. OpenRouter (optional — cloud LLM alternative)
-
-Instead of running a local LLM, you can use [OpenRouter](https://openrouter.ai) for cloud-based models (some are free):
-
-1. Create an account at [openrouter.ai](https://openrouter.ai)
-2. Get an API key from [Keys page](https://openrouter.ai/keys)
-3. Put it in your `.env` file
-
-Free models that work well:
-- `nousresearch/hermes-3-llama-3.1-405b:free`
-- `google/gemini-2.0-flash-exp:free`
-
-## Installation
+Requires **Python 3.12+** and **FFmpeg** on `PATH`.
 
 ```bash
-# Clone the repo
 git clone https://github.com/yeekcay/cliptioner.git
 cd cliptioner
 
-# Create virtual environment with Python 3.12
 py -3.12 -m venv venv_py312
-# Linux/Mac: python3.12 -m venv venv_py312
+venv_py312\Scripts\activate
 
-# Activate it
-venv_py312\Scripts\activate        # Windows
-source venv_py312/bin/activate     # Linux/Mac
+# NVIDIA GPU (CUDA 12.6):
+pip install torch==2.8.0+cu126 torchvision==0.23.0+cu126 torchaudio==2.8.0+cu126 --index-url https://download.pytorch.org/whl/cu126
+# CPU only:
+# pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cpu
 
-# Install CUDA torch stack first (CUDA 12.6)
-pip install torch==2.8.0+cu126 torchvision==0.23.0+cu126 torchaudio==2.8.0+cu126 \
-    --index-url https://download.pytorch.org/whl/cu126
-
-# Install WhisperX from git (required for pyannote 4.x compatibility)
 pip install git+https://github.com/m-bain/whisperX.git@main
-
-# Install remaining dependencies
 pip install -r requirements.txt
-```
 
-### Environment Setup
-
-Copy `.env.example` to `.env` and fill in your tokens:
-
-```bash
-cp .env.example .env
-```
-
-```
-HUGGINGFACE_TOKEN=your_huggingface_token_here
-OPENROUTER_API_KEY=your_openrouter_api_key_here
-```
-
-The HuggingFace token is required for speaker diarization. The OpenRouter key is only needed if you use cloud LLM models instead of local Ollama.
-
-## Usage
-
-### Web UI
-
-```bash
 python ui.py
 ```
 
-This launches a **desktop app window** (via pywebview) with the UI served by an embedded Flask server. Also accessible in any browser at http://localhost:5000
+---
 
-The UI provides:
-- File pickers for input video, output folder, background audio
-- LLM model selection (Ollama or OpenRouter)
-- Caption settings (max words, punctuation, position, orientation)
-- Speaker diarization with color pickers per speaker
-- Audio overlay settings (intro, background, outro)
-- Clip history avoidance and elimination options
-- Real-time log streaming
+## AI Options
 
-### CLI
+Both AI integrations are **completely optional** — you can caption any video without an account or API key.
+
+| Feature | Provider | Free? | Runs Locally? |
+|---|---|---|---|
+| **Finding clips** | [Ollama](https://ollama.com) (`llama3.1:8b`, `qwen2.5:7b`, etc.) **or** [OpenRouter](https://openrouter.ai) | Ollama: Yes · OpenRouter: Free tier available | Ollama: Yes · OpenRouter: No |
+| **Speaker colors** | [Hugging Face](https://huggingface.co) token for `pyannote/speaker-diarization-community-1` | Yes | Yes (downloads once) |
+
+<details>
+<summary><strong>Setup: Hugging Face token (optional, ~2 min — for speaker colors)</strong></summary>
+
+1. Create a free account at [huggingface.co/join](https://huggingface.co/join)
+2. Accept model terms at [pyannote/speaker-diarization-community-1](https://hf.co/pyannote/speaker-diarization-community-1)
+3. Create a **Read** token at [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens)
+4. Paste it into **Settings → Hugging Face token** in the app (or set `HUGGINGFACE_TOKEN=...` in `.env`)
+
+</details>
+
+<details>
+<summary><strong>Setup: Ollama (optional — for free, private local AI clip picking)</strong></summary>
+
+Install from [ollama.com](https://ollama.com), then pull a model:
 
 ```bash
-# Add captions to a video
-python cli.py process --input video.mp4 --output OUTPUT_VIDEOS --max-words 3 --no-punctuation
-
-# Extract clips with a local Ollama model
-python cli.py extract --input long_video.mp4 --llm-model llama3.1:8b --max-clips 10
-
-# Extract + caption in one pass with diarization and audio overlays
-python cli.py extract --input long_video.mp4 \
-    --llm-model llama3.1:8b --add-captions --single-pass \
-    --max-clips 20 --min-duration 15 --max-duration 170 \
-    --sort-by-rating --separate-clips \
-    --diarize --min-speakers 2 --max-speakers 2 \
-    --speaker-colors '{"SPEAKER_00":"#ffffff","SPEAKER_01":"#ffd700"}' \
-    --max-words 3 --no-punctuation --caption-position center \
-    --orientation vertical --skip-first-seconds 540 \
-    --intro-audio swoosh.mp3 \
-    --bg-audio background_music.mp3 --bg-volume 0.15 --bg-loop \
-    --avoid-previous-clips --eliminate-previous-clips
-
-# Use OpenRouter instead of Ollama
-python cli.py extract --input long_video.mp4 \
-    --use-openrouter \
-    --openrouter-key $OPENROUTER_API_KEY \
-    --openrouter-model nousresearch/hermes-3-llama-3.1-405b:free
+ollama pull llama3.1:8b     # recommended starting point
 ```
 
-See [docs/CLI.md](docs/CLI.md) for the full CLI reference.
+Also works well with `qwen2.5:7b`, `deepseek-r1:14b`, and `mistral`. Cliptioner auto-starts Ollama when needed and lets you choose any installed model from the **AI clips** page.
 
-## How It Works
+</details>
 
-### Captioning Pipeline
+---
 
-1. **Transcription**: WhisperX (large-v3) transcribes the video audio → word-level timestamps
-2. **Diarization**: pyannote community-1 assigns speaker labels to each word
-3. **Caption grouping**: Words are grouped into captions by speaker changes, natural pauses, and max word count
-4. **Rendering**: ffmpeg burns ASS subtitles into the video with per-speaker colors, scaling/cropping to the target orientation
+## Quick Start
 
-### Clip Extraction Pipeline
+1. Launch **Cliptioner** → choose **Caption a video** or **Find clips with AI** on the **Start** page
+2. Select your input video and speech model (`large-v3-turbo` for fast GPU runs, `large-v3` for maximum accuracy)
+3. Customize **AI clips**, **Captions**, **Speakers**, **Video**, or **Audio** (all options persist across launches)
+4. Press **Start** and track live progress on the **Activity** page
 
-1. **Transcription** — same as above (cached for reuse)
-2. **LLM analysis**: The transcript is split into ~15-minute chunks. Each chunk is sent to the LLM with instructions to find interesting moments. The LLM returns clip suggestions with start/end times, titles, and ratings.
-3. **Post-processing**:
-   - Clip boundaries are **snapped to nearest sentence boundaries** in the transcription to avoid mid-sentence cuts
-   - Overlapping clips are merged (unless merging would exceed max duration)
-   - Clips exceeding max duration are trimmed to the nearest sentence boundary
-   - Clips are filtered by min/max duration and sorted by rating
-4. **Extraction + captioning**: Each clip is extracted and captioned in a single ffmpeg pass (single-pass mode) or separately (two-step mode)
+---
 
-### Clip History
+## CLI
 
-The app saves a history of extracted clips per video. On subsequent runs:
-- **Avoid previously found clips**: Adds instructions to the LLM prompt to not suggest the same clips
-- **Eliminate previously found clips**: Programmatically filters out any clips that overlap with history, even if the LLM ignores the avoidance instructions
+Every desktop option is available on the command line for scripting and batch workflows:
 
-## Project Structure
+```bash
+# Caption a video in 9:16 with face-tracking smart crop, speaker colors, and spoken-word highlight
+python cli.py process --input video.mp4 --orientation vertical --smart-crop --diarize --word-highlight
 
-```
-cliptioner/
-├── ui.py                          # Web UI (Flask + pywebview)
-├── cli.py                         # CLI entry point (Typer)
-├── config.py                      # Configuration (models, paths, settings)
-├── main.py                        # Core processing (VideoCreation class, WhisperX)
-├── requirements.txt
-├── .env.example
-│
-├── modules/
-│   ├── captioner/
-│   │   ├── ffmpeg_renderer.py     # ASS caption rendering + clip extraction via ffmpeg
-│   │   └── caption_groups.py      # Word grouping into captions
-│   └── clipper/
-│       └── llm_clipper.py         # LLM-driven clip extraction + boundary snapping
-│
-├── FONTS/                         # Caption fonts (included)
-├── docs/CLI.md                    # CLI reference
-└── LICENSE.md                     # CC BY-NC-SA 4.0
+# Find clips locally with Ollama and render them in parallel single-pass mode
+python cli.py extract --input podcast.mp4 --llm-model llama3.1:8b \
+  --whisper-model large-v3-turbo --add-captions --single-pass \
+  --max-clips 10 --separate-clips --smart-crop --diarize
+
+# Use OpenRouter cloud models (reads OPENROUTER_API_KEY from .env)
+python cli.py extract --input podcast.mp4 --use-openrouter \
+  --openrouter-model google/gemini-2.0-flash-exp:free --add-captions --single-pass
 ```
 
-## Configuration
+See **[docs/CLI.md](docs/CLI.md)** for all flags and **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** for a full technical breakdown of the pipeline.
 
-Edit `config.py` to customize:
-- **WhisperX model**: `large-v3` by default (options: tiny, base, small, medium, large-v2, large-v3)
-- **Caption font, size, position** (top/center/bottom)
-- **GPU encoding**: NVENC preset, codec, quality
-- **LLM defaults**: model, max clips, duration range
-- **Speaker colors**: hex color per speaker ID
-- **Audio overlay**: intro/outro/background audio paths, volume, loop, transitions
-- **Output paths**: input/output/transcription directories
+---
 
-## Tech Stack
+## Requirements
 
-| Component | Version | Notes |
-|-----------|---------|-------|
-| Python | 3.12+ | Required by WhisperX |
-| PyTorch | 2.8.0+cu126 | CUDA 12.6 GPU build |
-| WhisperX | 3.8.7+ | From git main branch |
-| pyannote.audio | 4.0+ | Speaker diarization (community-1 model) |
-| ffmpeg | 6.0+ | System install recommended |
-| Ollama | 0.4+ | Local LLM inference |
-| Flask + pywebview | — | Desktop web UI |
+| | Minimum | Recommended |
+|---|---|---|
+| **OS** | Windows 10 (64-bit) | Windows 11 |
+| **GPU** | None (CPU mode) | NVIDIA GPU with CUDA + NVENC |
+| **RAM** | 8 GB | 16 GB+ |
+| **Disk** | ~10 GB free | ~15 GB (models + temp files) |
+| **FFmpeg** | Auto-installed by the Windows installer | On `PATH` for source installs |
 
-## Credits
+<details>
+<summary><strong>Troubleshooting &amp; Building the Installer</strong></summary>
 
-This project is a heavily modified fork of **[Short-Video-Creator](https://github.com/sw-aka/Short-Video-Creator)** by [sw-aka](https://github.com/sw-aka), which provided the original project structure, background video compositing, and caption rendering foundation. The codebase has been substantially rewritten and extended with:
+- **"ffmpeg is missing"** — Reinstall via the Windows installer, or run `winget install Gyan.FFmpeg`.
+- **Speaker colors are disabled** — Add a free Hugging Face Read token under **Settings**.
+- **First-run setup failed** — Open `%LOCALAPPDATA%\Programs\Cliptioner` and run `setup.bat` to inspect the output.
+- **Build the installer yourself** — Install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and run `installer\build_installer.bat`.
 
-- WhisperX word-level transcription replacing Parakeet/onnx-asr
-- pyannote speaker diarization with per-speaker caption colors
-- LLM-driven clip extraction (Ollama/OpenRouter) with boundary snapping and merge logic
-- Single-pass extract + caption ffmpeg pipeline
-- Audio overlay system (intro/outro/background music)
-- Clip history with avoidance and elimination
-- Flask + pywebview desktop UI
+</details>
 
-The LLM-assisted clipping concept was inspired by **[FunClip](https://github.com/modelscope/FunClip)** by [ModelScope](https://github.com/modelscope) (Alibaba Tongyi Speech Lab).
+---
 
-This project also builds on the following open-source projects:
+## Credits & License
 
-- **[WhisperX](https://github.com/m-bain/whisperX)** by Max Bain — word-level transcription with alignment
-- **[pyannote.audio](https://github.com/pyannote/pyannote-audio)** by Hervé Bredin — speaker diarization
-- **[faster-whisper](https://github.com/SYSTRAN/faster-whisper)** by SYSTRAN — CTranslate2-based Whisper inference
-- **[ffmpeg](https://ffmpeg.org/)** — video processing and encoding
-- **[Ollama](https://ollama.com)** — local LLM runtime
-- **[OpenRouter](https://openrouter.ai)** — cloud LLM API access
+Cliptioner originally started as a heavily modified fork of [Short-Video-Creator](https://github.com/sw-aka/Short-Video-Creator) and has since been substantially rewritten with WhisperX alignment, pyannote speaker diarization, LLM clip extraction, single-pass FFmpeg ASS rendering, active-speaker smart crop, and a native desktop UI.
 
-## License
+Built with [WhisperX](https://github.com/m-bain/whisperX) · [pyannote.audio](https://github.com/pyannote/pyannote-audio) · [faster-whisper](https://github.com/SYSTRAN/faster-whisper) · [FFmpeg](https://ffmpeg.org) · [Ollama](https://ollama.com) · [OpenRouter](https://openrouter.ai) · Clip selection inspired by [FunClip](https://github.com/modelscope/FunClip).
 
-[CC BY-NC-SA 4.0](LICENSE.md) — Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International.
+Licensed under **[CC BY-NC-SA 4.0](LICENSE.md)** — free for non-commercial use with attribution.

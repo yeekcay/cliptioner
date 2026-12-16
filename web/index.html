@@ -1,0 +1,580 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Cliptioner</title>
+    <link rel="icon" href="/favicon.ico">
+    <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+
+<!-- ================= Navigation ================= -->
+<nav>
+    <div class="app-title">
+        <img src="/app-icon.png" alt="" onerror="this.outerHTML='<div class=&quot;app-logo icon&quot;>&#xE714;</div>'">
+        <span>Cliptioner</span>
+    </div>
+    <button class="nav-item active" data-page="start"><i class="icon">&#xE80F;</i><span>Start</span></button>
+    <div class="nav-section">Options</div>
+    <button class="nav-item" data-page="clips" id="navClips"><i class="icon">&#xE8C6;</i><span>AI clips</span><span class="badge" id="navClipsBadge">Find clips only</span></button>
+    <button class="nav-item" data-page="captions"><i class="icon">&#xE7F0;</i><span>Captions</span></button>
+    <button class="nav-item" data-page="speakers"><i class="icon">&#xE716;</i><span>Speakers</span></button>
+    <button class="nav-item" data-page="video"><i class="icon">&#xE714;</i><span>Video</span></button>
+    <button class="nav-item" data-page="audio"><i class="icon">&#xE8D6;</i><span>Audio</span></button>
+    <div class="nav-section">Run</div>
+    <button class="nav-item" data-page="activity"><i class="icon">&#xE9D9;</i><span>Activity</span><span class="dot" id="navActivityDot"></span></button>
+    <div class="nav-spacer"></div>
+    <button class="nav-item" data-page="settings"><i class="icon">&#xE713;</i><span>Settings</span></button>
+</nav>
+
+<!-- ================= Pages ================= -->
+<main>
+    <button id="backBtn" class="back-btn" hidden><i class="icon">&#xE72B;</i><span id="backLabel">Back</span></button>
+
+    <!-- START -->
+    <section class="page active" id="page-start">
+        <div class="page-header">
+            <h1>New project</h1>
+            <p>Choose what you want to do, pick a video, then press <strong>Start</strong>.</p>
+        </div>
+
+        <div id="startAlert"></div>
+
+        <h2 class="section">What do you want to do?</h2>
+        <div class="choices">
+            <label class="choice">
+                <input type="radio" name="mode" value="process" checked>
+                <div class="choice-body">
+                    <div class="choice-icon icon">&#xE7F0;</div>
+                    <div>
+                        <span class="choice-title">Caption a video</span>
+                        <span class="choice-desc">Transcribe the whole video and burn word-by-word captions into it.</span>
+                    </div>
+                </div>
+            </label>
+            <label class="choice">
+                <input type="radio" name="mode" value="extract">
+                <div class="choice-body">
+                    <div class="choice-icon icon">&#xE8C6;</div>
+                    <div>
+                        <span class="choice-title">Find clips with AI</span>
+                        <span class="choice-desc">Let an AI model pick the best moments from a long video and turn them into short captioned clips.</span>
+                    </div>
+                </div>
+            </label>
+        </div>
+
+        <h2 class="section">Files</h2>
+        <div class="group">
+            <div class="row stack">
+                <div class="row-text">
+                    <span class="row-title">Input video</span>
+                    <span class="row-desc">MP4, MOV, MKV, AVI or WEBM</span>
+                </div>
+                <div class="path-field">
+                    <input type="text" id="input" data-persist placeholder="Select a video file...">
+                    <button class="btn" data-pick="file" data-target="input"><i class="icon">&#xE8E5;</i>Browse</button>
+                </div>
+            </div>
+            <div class="row stack">
+                <div class="row-text">
+                    <span class="row-title">Output folder</span>
+                    <span class="row-desc" id="outputHint">Leave empty to use the default folder</span>
+                </div>
+                <div class="path-field">
+                    <input type="text" id="output" data-persist placeholder="Default folder">
+                    <button class="btn" data-pick="folder" data-target="output"><i class="icon">&#xE8B7;</i>Browse</button>
+                </div>
+            </div>
+        </div>
+
+        <h2 class="section">Transcription</h2>
+        <div class="group">
+            <div class="row">
+                <i class="icon row-icon">&#xE720;</i>
+                <div class="row-text">
+                    <span class="row-title">Speech recognition quality</span>
+                    <span class="row-desc">Higher quality is more accurate but slower. "Best" needs an NVIDIA GPU to be fast.</span>
+                </div>
+                <div class="row-control">
+                    <select id="whisper_model" data-persist class="w-md">
+                        <option value="tiny">Fastest (tiny)</option>
+                        <option value="base">Fast (base)</option>
+                        <option value="small">Balanced (small)</option>
+                        <option value="medium">Good (medium)</option>
+                        <option value="large-v2">Best (large-v2)</option>
+                        <option value="large-v3" selected>Best (large-v3)</option>
+                        <option value="large-v3-turbo">Fast + Best (large-v3-turbo)</option>
+                    </select>
+                </div>
+            </div>
+        </div>
+
+        <h2 class="section">Current settings</h2>
+        <div class="group" id="settingsSummary"></div>
+    </section>
+
+    <!-- AI CLIPS -->
+    <section class="page" id="page-clips">
+        <div class="page-header">
+            <h1>AI clips</h1>
+            <p>How the AI finds and exports clips. Only used when <strong>Find clips with AI</strong> is selected.</p>
+        </div>
+        <div id="clipsModeNotice" class="infobar">
+            <i class="icon">&#xE946;</i>
+            <div class="infobar-text">These settings only apply to <strong>Find clips with AI</strong>.</div>
+            <button class="btn" id="switchToExtract">Switch to Find clips</button>
+        </div>
+
+        <h2 class="section">AI model</h2>
+        <div class="group">
+            <div class="row">
+                <i class="icon row-icon">&#xE99A;</i>
+                <div class="row-text">
+                    <span class="row-title">Where the AI runs</span>
+                    <span class="row-desc">Local runs privately on your PC with Ollama (free). Cloud uses OpenRouter (needs an API key).</span>
+                </div>
+                <div class="row-control">
+                    <div class="segmented">
+                        <label><input type="radio" name="llm_backend" value="ollama" checked><span>Local (Ollama)</span></label>
+                        <label><input type="radio" name="llm_backend" value="openrouter"><span>Cloud (OpenRouter)</span></label>
+                    </div>
+                </div>
+            </div>
+            <div class="row sub" id="ollamaRow">
+                <div class="row-text">
+                    <span class="row-title">Local model</span>
+                    <span class="row-desc" id="ollamaStatus">Checking Ollama...</span>
+                </div>
+                <div class="row-control">
+                    <button class="btn hidden" id="startOllama"><i class="icon">&#xE768;</i>Start Ollama</button>
+                    <select id="llm_model" class="w-md"><option value="">Loading...</option></select>
+                    <button class="btn icon-only subtle" id="refreshOllama" title="Refresh model list"><i class="icon">&#xE72C;</i></button>
+                </div>
+            </div>
+            <div class="row sub hidden" id="openrouterRow">
+                <div class="row-text">
+                    <span class="row-title">Cloud model</span>
+                    <span class="row-desc" id="openrouterStatus">API key: checking...</span>
+                </div>
+                <div class="row-control">
+                    <select id="openrouter_model" data-persist class="w-lg">
+                        <option value="nousresearch/hermes-3-llama-3.1-405b:free">Hermes 3 Llama 405B (free)</option>
+                        <option value="openai/gpt-4o-mini">GPT-4o mini</option>
+                        <option value="openai/gpt-4o">GPT-4o</option>
+                        <option value="anthropic/claude-3.5-sonnet">Claude 3.5 Sonnet</option>
+                        <option value="meta-llama/llama-3.1-70b-instruct">Llama 3.1 70B</option>
+                        <option value="meta-llama/llama-3.1-405b-instruct">Llama 3.1 405B</option>
+                        <option value="google/gemini-pro-1.5">Gemini 1.5 Pro</option>
+                        <option value="mistralai/mistral-large">Mistral Large</option>
+                        <option value="qwen/qwen-2.5-72b-instruct">Qwen 2.5 72B</option>
+                    </select>
+                </div>
+            </div>
+        </div>
+
+        <h2 class="section">What to look for</h2>
+        <div class="group">
+            <div class="row stack">
+                <div class="row-text">
+                    <span class="row-title">Instructions for the AI (optional)</span>
+                    <span class="row-desc">For example: "funny moments", "practical tips", "the story about the car crash".</span>
+                </div>
+                <textarea id="custom_prompt" data-persist rows="2" placeholder="Complete stories, funny moments or engaging conversations">Interesting & Funny Moments</textarea>
+            </div>
+            <div class="row">
+                <i class="icon row-icon">&#xE8FD;</i>
+                <div class="row-text"><span class="row-title">Number of clips</span><span class="row-desc">Maximum number of clips to create</span></div>
+                <div class="row-control"><input type="number" id="max_clips" data-persist value="5" min="1" max="50"></div>
+            </div>
+            <div class="row">
+                <i class="icon row-icon">&#xE916;</i>
+                <div class="row-text"><span class="row-title">Clip length</span><span class="row-desc">Minimum and maximum length of each clip, in seconds</span></div>
+                <div class="row-control">
+                    <input type="number" id="min_duration" data-persist value="30" min="1"> <span class="muted">to</span>
+                    <input type="number" id="max_duration" data-persist value="180" min="1"> <span class="muted">sec</span>
+                </div>
+            </div>
+            <div class="row">
+                <i class="icon row-icon">&#xEB9D;</i>
+                <div class="row-text"><span class="row-title">Skip the intro</span><span class="row-desc">Ignore clips that start within the first N seconds</span></div>
+                <div class="row-control"><input type="number" id="skip_first" data-persist value="30" min="0"> <span class="muted">sec</span></div>
+            </div>
+        </div>
+
+        <h2 class="section">Export</h2>
+        <div class="group">
+            <div class="row">
+                <i class="icon row-icon">&#xE7F0;</i>
+                <div class="row-text"><span class="row-title">Add captions to clips</span><span class="row-desc">Uses the settings on the Captions page</span></div>
+                <div class="row-control"><label class="toggle"><span class="state"></span><input type="checkbox" id="add_captions" data-persist checked><span class="track"></span></label></div>
+            </div>
+            <div class="row">
+                <i class="icon row-icon">&#xE8A9;</i>
+                <div class="row-text"><span class="row-title">Save as</span><span class="row-desc">One file per clip, or all clips joined into one video</span></div>
+                <div class="row-control">
+                    <div class="segmented">
+                        <label><input type="radio" name="separate" value="separate" checked><span>Separate files</span></label>
+                        <label><input type="radio" name="separate" value="combined"><span>One video</span></label>
+                    </div>
+                </div>
+            </div>
+            <div class="row">
+                <i class="icon row-icon">&#xE8CB;</i>
+                <div class="row-text"><span class="row-title">Order clips by</span></div>
+                <div class="row-control">
+                    <div class="segmented">
+                        <label><input type="radio" name="sort" value="time" checked><span>Time in video</span></label>
+                        <label><input type="radio" name="sort" value="rating"><span>AI rating</span></label>
+                    </div>
+                </div>
+            </div>
+            <div class="row">
+                <i class="icon row-icon">&#xE945;</i>
+                <div class="row-text"><span class="row-title">Fast rendering</span><span class="row-desc">Cut and caption each clip in one step (faster, no uncaptioned copies kept)</span></div>
+                <div class="row-control"><label class="toggle"><span class="state"></span><input type="checkbox" id="single_pass" data-persist checked><span class="track"></span></label></div>
+            </div>
+        </div>
+
+        <h2 class="section">Re-running the same video</h2>
+        <div class="group">
+            <div class="row">
+                <i class="icon row-icon">&#xE81C;</i>
+                <div class="row-text"><span class="row-title">Ask for new moments</span><span class="row-desc">Tell the AI which clips it already found in earlier runs</span></div>
+                <div class="row-control"><label class="toggle"><span class="state"></span><input type="checkbox" id="avoid_previous_clips" data-persist checked><span class="track"></span></label></div>
+            </div>
+            <div class="row">
+                <i class="icon row-icon">&#xE894;</i>
+                <div class="row-text"><span class="row-title">Never repeat a clip</span><span class="row-desc">Remove any clip that overlaps an earlier one (may return fewer clips)</span></div>
+                <div class="row-control"><label class="toggle"><span class="state"></span><input type="checkbox" id="eliminate_previous_clips" data-persist checked><span class="track"></span></label></div>
+            </div>
+        </div>
+    </section>
+
+    <!-- CAPTIONS -->
+    <section class="page" id="page-captions">
+        <div class="page-header">
+            <h1>Captions</h1>
+            <p>How captions look on the video.</p>
+        </div>
+
+        <h2 class="section">Style</h2>
+        <div class="group">
+            <div class="row">
+                <i class="icon row-icon">&#xE8A0;</i>
+                <div class="row-text"><span class="row-title">Position</span></div>
+                <div class="row-control">
+                    <div class="segmented">
+                        <label><input type="radio" name="caption_position" value="top"><span>Top</span></label>
+                        <label><input type="radio" name="caption_position" value="center"><span>Center</span></label>
+                        <label><input type="radio" name="caption_position" value="bottom" checked><span>Bottom</span></label>
+                    </div>
+                </div>
+            </div>
+            <div class="row">
+                <i class="icon row-icon">&#xE8D2;</i>
+                <div class="row-text"><span class="row-title">Words per caption</span><span class="row-desc">Fewer words = faster, punchier captions</span></div>
+                <div class="row-control"><input type="number" id="max_words" data-persist value="3" min="1" max="20"></div>
+            </div>
+            <div class="row">
+                <i class="icon row-icon">&#xE8E9;</i>
+                <div class="row-text"><span class="row-title">Remove punctuation</span><span class="row-desc">Hide commas, periods, etc. for a cleaner look</span></div>
+                <div class="row-control"><label class="toggle"><span class="state"></span><input type="checkbox" id="no_punctuation" data-persist checked><span class="track"></span></label></div>
+            </div>
+            <div class="row">
+                <i class="icon row-icon">&#xE7E6;</i>
+                <div class="row-text"><span class="row-title">Highlight spoken word</span><span class="row-desc">Emphasize each word as it is spoken (Shorts / Reels style)</span></div>
+                <div class="row-control"><label class="toggle"><span class="state"></span><input type="checkbox" id="word_highlight" data-persist checked><span class="track"></span></label></div>
+            </div>
+        </div>
+
+        <h2 class="section">Intro caption</h2>
+        <div class="group">
+            <div class="row stack">
+                <div class="row-text">
+                    <span class="row-title">Text shown at the start</span>
+                    <span class="row-desc">For example "Subscribe for more!". Leave empty for none.</span>
+                </div>
+                <input type="text" id="custom_caption_text" data-persist placeholder="No intro caption">
+            </div>
+            <div class="row" id="useTitleRow">
+                <i class="icon row-icon">&#xE8EC;</i>
+                <div class="row-text"><span class="row-title">Use the AI's clip title instead</span><span class="row-desc">Each clip starts with its own title (Find clips only)</span></div>
+                <div class="row-control"><label class="toggle"><span class="state"></span><input type="checkbox" id="custom_caption_use_title" data-persist><span class="track"></span></label></div>
+            </div>
+            <div class="row" id="introStyleRow">
+                <i class="icon row-icon">&#xE790;</i>
+                <div class="row-text"><span class="row-title">Intro style</span></div>
+                <div class="row-control">
+                    <select id="custom_caption_position" data-persist>
+                        <option value="top">Top</option>
+                        <option value="center" selected>Center</option>
+                        <option value="bottom">Bottom</option>
+                    </select>
+                    <input type="number" id="custom_caption_font_size" data-persist value="80" min="20" max="200" title="Font size">
+                    <input type="color" id="custom_caption_color" data-persist value="#FFFFFF" title="Text color">
+                    <input type="number" id="custom_caption_duration" data-persist value="3" min="0.5" max="30" step="0.5" title="Seconds on screen">
+                    <span class="muted">sec</span>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- SPEAKERS -->
+    <section class="page" id="page-speakers">
+        <div class="page-header">
+            <h1>Speakers</h1>
+            <p>Give each person their own caption color.</p>
+        </div>
+        <div id="hfNotice" class="infobar hidden">
+            <i class="icon">&#xE946;</i>
+            <div class="infobar-text"><strong>Optional feature.</strong> Speaker colors need a free Hugging Face token. Everything else works without it.</div>
+            <button class="btn" data-goto="settings">Add token</button>
+        </div>
+        <div class="group">
+            <div class="row" id="diarizeRow">
+                <i class="icon row-icon">&#xE716;</i>
+                <div class="row-text"><span class="row-title">Detect speakers</span><span class="row-desc">Color captions by who is talking</span></div>
+                <div class="row-control"><label class="toggle"><span class="state"></span><input type="checkbox" id="diarize" data-persist><span class="track"></span></label></div>
+            </div>
+            <div class="row sub" id="speakerCountRow">
+                <div class="row-text"><span class="row-title">Number of speakers</span><span class="row-desc">Setting the exact number improves accuracy</span></div>
+                <div class="row-control">
+                    <select id="speaker_count" data-persist>
+                        <option value="">Detect automatically</option>
+                        <option value="2">2</option><option value="3">3</option><option value="4">4</option>
+                        <option value="5">5</option><option value="6">6</option>
+                    </select>
+                </div>
+            </div>
+            <div class="row sub" id="speakerColorsRow">
+                <div class="row-text"><span class="row-title">Colors</span></div>
+                <div class="row-control swatches">
+                    <label class="swatch"><input type="color" id="spk_color_0" data-persist value="#FFFFFF">1</label>
+                    <label class="swatch"><input type="color" id="spk_color_1" data-persist value="#FFD700">2</label>
+                    <label class="swatch"><input type="color" id="spk_color_2" data-persist value="#00FFFF">3</label>
+                    <label class="swatch"><input type="color" id="spk_color_3" data-persist value="#FF69B4">4</label>
+                </div>
+            </div>
+            <div class="row">
+                <i class="icon row-icon">&#xE790;</i>
+                <div class="row-text"><span class="row-title">Use one color for everyone</span><span class="row-desc">All captions in white</span></div>
+                <div class="row-control"><label class="toggle"><span class="state"></span><input type="checkbox" id="single_color" data-persist><span class="track"></span></label></div>
+            </div>
+        </div>
+    </section>
+
+    <!-- VIDEO -->
+    <section class="page" id="page-video">
+        <div class="page-header">
+            <h1>Video</h1>
+            <p>Output format and framing.</p>
+        </div>
+        <h2 class="section">Format</h2>
+        <div class="choices">
+            <label class="choice">
+                <input type="radio" name="orientation" value="vertical" checked>
+                <div class="choice-body">
+                    <div class="choice-icon icon">&#xE8EA;</div>
+                    <div><span class="choice-title">Vertical 9:16</span><span class="choice-desc">1080×1920 — Shorts, TikTok, Reels</span></div>
+                </div>
+            </label>
+            <label class="choice">
+                <input type="radio" name="orientation" value="horizontal">
+                <div class="choice-body">
+                    <div class="choice-icon icon">&#xE7F4;</div>
+                    <div><span class="choice-title">Horizontal 16:9</span><span class="choice-desc">1920×1080 — YouTube</span></div>
+                </div>
+            </label>
+        </div>
+
+        <h2 class="section">Framing</h2>
+        <div class="group">
+            <div class="row">
+                <i class="icon row-icon">&#xE7A8;</i>
+                <div class="row-text"><span class="row-title">Smart crop</span><span class="row-desc">Keep faces and the person talking in frame instead of cropping the center. Best for live-action footage.</span></div>
+                <div class="row-control"><label class="toggle"><span class="state"></span><input type="checkbox" id="smart_crop" data-persist><span class="track"></span></label></div>
+            </div>
+            <div class="row stack" id="backgroundRow">
+                <div class="row-text">
+                    <span class="row-title">Background video (optional)</span>
+                    <span class="row-desc">Stack gameplay or other footage under the main video. Caption a video only.</span>
+                </div>
+                <div class="path-field">
+                    <input type="text" id="background" data-persist placeholder="None">
+                    <button class="btn" data-pick="file" data-target="background"><i class="icon">&#xE8E5;</i>Browse</button>
+                    <button class="btn icon-only subtle" data-clear="background" title="Clear"><i class="icon">&#xE894;</i></button>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- AUDIO -->
+    <section class="page" id="page-audio">
+        <div class="page-header">
+            <h1>Audio</h1>
+            <p>Add sound effects and background music.</p>
+        </div>
+        <h2 class="section">Sounds</h2>
+        <div class="group">
+            <div class="row stack">
+                <div class="row-text"><span class="row-title">Intro sound</span><span class="row-desc">Plays at the start (e.g. a swoosh)</span></div>
+                <div class="path-field">
+                    <input type="text" id="intro_audio" data-persist placeholder="None">
+                    <button class="btn" data-pick="audio" data-target="intro_audio"><i class="icon">&#xE8E5;</i>Browse</button>
+                    <button class="btn icon-only subtle" data-clear="intro_audio" title="Clear"><i class="icon">&#xE894;</i></button>
+                </div>
+            </div>
+            <div class="row stack">
+                <div class="row-text"><span class="row-title">Outro sound</span><span class="row-desc">Plays at the end</span></div>
+                <div class="path-field">
+                    <input type="text" id="outro_audio" data-persist placeholder="None">
+                    <button class="btn" data-pick="audio" data-target="outro_audio"><i class="icon">&#xE8E5;</i>Browse</button>
+                    <button class="btn icon-only subtle" data-clear="outro_audio" title="Clear"><i class="icon">&#xE894;</i></button>
+                </div>
+            </div>
+            <div class="row">
+                <i class="icon row-icon">&#xE8B1;</i>
+                <div class="row-text"><span class="row-title">How sounds are added</span><span class="row-desc">Mix over the clip, or add a short frozen frame before/after with a transition</span></div>
+                <div class="row-control">
+                    <div class="segmented">
+                        <label><input type="radio" name="audio_mode" value="overlap" checked><span>Mix over clip</span></label>
+                        <label><input type="radio" name="audio_mode" value="extend"><span>Add before / after</span></label>
+                    </div>
+                </div>
+            </div>
+            <div class="row sub" id="transitionRow">
+                <div class="row-text"><span class="row-title">Transition</span></div>
+                <div class="row-control">
+                    <select id="audio_transition" data-persist>
+                        <option value="slideleft" selected>Slide left</option>
+                        <option value="slideright">Slide right</option>
+                        <option value="slideup">Slide up</option>
+                        <option value="slidedown">Slide down</option>
+                        <option value="fade">Fade</option>
+                        <option value="wipeleft">Wipe left</option>
+                        <option value="wiperight">Wipe right</option>
+                    </select>
+                </div>
+            </div>
+        </div>
+
+        <h2 class="section">Background music</h2>
+        <div class="group">
+            <div class="row stack">
+                <div class="row-text"><span class="row-title">Music files</span><span class="row-desc">Pick one or more files; they play in order</span></div>
+                <div class="path-field">
+                    <input type="text" id="bg_audio" data-persist placeholder="None">
+                    <button class="btn" data-pick="audio-multi" data-target="bg_audio"><i class="icon">&#xE8E5;</i>Browse</button>
+                    <button class="btn icon-only subtle" data-clear="bg_audio" title="Clear"><i class="icon">&#xE894;</i></button>
+                </div>
+            </div>
+            <div class="row">
+                <i class="icon row-icon">&#xE767;</i>
+                <div class="row-text"><span class="row-title">Music volume</span><span class="row-desc">Relative to the speech</span></div>
+                <div class="row-control">
+                    <input type="range" id="bg_volume" data-persist min="0" max="100" value="15">
+                    <span class="range-value" id="bgVolumeValue">15%</span>
+                </div>
+            </div>
+            <div class="row">
+                <i class="icon row-icon">&#xE8EE;</i>
+                <div class="row-text"><span class="row-title">Loop music</span><span class="row-desc">Start the playlist again if it ends before the video</span></div>
+                <div class="row-control"><label class="toggle"><span class="state"></span><input type="checkbox" id="bg_loop" data-persist checked><span class="track"></span></label></div>
+            </div>
+        </div>
+    </section>
+
+    <!-- ACTIVITY -->
+    <section class="page" id="page-activity">
+        <div class="page-header">
+            <h1>Activity</h1>
+            <p>Progress of the current job.</p>
+        </div>
+        <div class="card progress-card">
+            <div class="progress-head">
+                <span class="title" id="progressTitle">Nothing running</span>
+                <span class="elapsed" id="elapsed"></span>
+            </div>
+            <div class="progress-bar" id="progressBar"><div class="fill" id="progressFill"></div></div>
+            <div class="steps" id="steps"></div>
+            <div class="progress-actions">
+                <button class="btn hidden" id="cancelBtn2"><i class="icon">&#xE711;</i>Cancel</button>
+                <button class="btn primary hidden" id="openFolderBtn"><i class="icon">&#xE838;</i>Open output folder</button>
+            </div>
+        </div>
+
+        <div class="card log-card">
+            <div class="log-toolbar">
+                <span class="title">Details</span>
+                <button class="btn subtle" id="copyLog"><i class="icon">&#xE8C8;</i>Copy</button>
+                <button class="btn subtle" id="clearLog"><i class="icon">&#xE74D;</i>Clear</button>
+            </div>
+            <div id="log"></div>
+        </div>
+    </section>
+
+    <!-- SETTINGS -->
+    <section class="page" id="page-settings">
+        <div class="page-header">
+            <h1>Settings</h1>
+            <p>Optional accounts and app status. Keys are stored only on this PC.</p>
+        </div>
+
+        <h2 class="section">Optional accounts</h2>
+        <div class="group">
+            <div class="row stack">
+                <div class="row-text">
+                    <span class="row-title">Hugging Face token <span class="muted" id="hfState"></span></span>
+                    <span class="row-desc">Only needed for speaker colors. Create a free account, accept the terms of <code>pyannote/speaker-diarization-community-1</code>, then create a Read token at huggingface.co/settings/tokens.</span>
+                </div>
+                <div class="path-field">
+                    <input type="password" id="hf_token" placeholder="hf_..." autocomplete="off">
+                    <button class="btn" id="removeHf">Remove</button>
+                </div>
+            </div>
+            <div class="row stack">
+                <div class="row-text">
+                    <span class="row-title">OpenRouter API key <span class="muted" id="orState"></span></span>
+                    <span class="row-desc">Only needed for cloud AI models. Local Ollama models don't need any key. Get one at openrouter.ai/keys.</span>
+                </div>
+                <div class="path-field">
+                    <input type="password" id="openrouter_key" placeholder="sk-or-v1-..." autocomplete="off">
+                    <button class="btn" id="removeOr">Remove</button>
+                </div>
+            </div>
+            <div class="row">
+                <div class="row-text"><span class="row-desc">Leave a field empty to keep the saved key.</span></div>
+                <div class="row-control"><button class="btn primary" id="saveKeys">Save keys</button></div>
+            </div>
+        </div>
+
+        <h2 class="section">System</h2>
+        <div class="group" id="systemStatus">
+            <div class="row"><i class="icon row-icon">&#xE7F8;</i><div class="row-text"><span class="row-title">Checking...</span></div></div>
+        </div>
+
+        <h2 class="section">Reset</h2>
+        <div class="group">
+            <div class="row">
+                <i class="icon row-icon">&#xE777;</i>
+                <div class="row-text"><span class="row-title">Restore default options</span><span class="row-desc">Resets all options in this app (does not remove saved keys)</span></div>
+                <div class="row-control"><button class="btn" id="resetOptions">Reset</button></div>
+            </div>
+        </div>
+    </section>
+</main>
+
+<!-- ================= Command bar ================= -->
+<footer class="command-bar">
+    <div class="summary"><i class="icon" id="summaryIcon">&#xE7F0;</i><span class="summary-text" id="summaryText"></span></div>
+    <span class="run-status" id="runStatus">Ready</span>
+    <button class="btn hidden" id="cancelBtn"><i class="icon">&#xE711;</i>Cancel</button>
+    <button class="btn primary large" id="runBtn"><i class="icon">&#xE768;</i>Start</button>
+</footer>
+
+<div class="toast-host" id="toastHost"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

@@ -39,10 +39,9 @@ python cli.py extract --input long_video.mp4 \
     --add-captions --single-pass --max-words 3 --no-punctuation \
     --orientation vertical --diarize --speaker-colors '{"SPEAKER_00":"#ff0000","SPEAKER_01":"#00ffff"}'
 
-# Use OpenRouter instead of Ollama
+# Use OpenRouter instead of Ollama (key read from OPENROUTER_API_KEY in .env / environment)
 python cli.py extract --input long_video.mp4 \
     --use-openrouter \
-    --openrouter-key $OPENROUTER_API_KEY \
     --openrouter-model nousresearch/hermes-3-llama-3.1-405b:free
 ```
 
@@ -59,7 +58,22 @@ python cli.py extract --input long_video.mp4 \
 | `--single-color`, `-s` | Use a single color for all captions | False |
 | `--max-words`, `-w` | Maximum words per caption | `config.MAX_WORDS_PER_CAPTION` |
 | `--no-punctuation` | Remove punctuation from captions | False |
-| `--whisper-model` | WhisperX model for transcription | `config.WHISPERX_MODEL` |
+| `--word-highlight/--no-word-highlight` | Highlight the actively spoken word inside each caption | `config.WORD_HIGHLIGHT` (on) |
+| `--whisper-model` | WhisperX model (`tiny`, `base`, `small`, `medium`, `large-v2`, `large-v3`, `large-v3-turbo`) | `config.WHISPERX_MODEL` |
+| `--diarize/--no-diarize` | Speaker diarization (per-speaker colors) | `config.ENABLE_DIARIZATION` |
+| `--min-speakers` / `--max-speakers` | Speaker count hints for diarization | None (auto) |
+| `--orientation` | Output orientation: vertical (1080x1920) or horizontal (1920x1080) | vertical |
+| `--speaker-colors` | JSON mapping speaker IDs to hex colors | None |
+| `--smart-crop/--no-smart-crop` | Keep faces / the active speaker in frame instead of center-cropping (needs `opencv-python-headless`) | `config.SMART_CROP` (off) |
+| `--intro-audio` / `--outro-audio` | Audio played at the start / end of the video | None |
+| `--bg-audio` | Background audio file (single) | None |
+| `--bg-audio-paths` | Background audio files (comma-separated, played sequentially) | None |
+| `--bg-volume` | Background audio volume (0.0-1.0) | 0.15 |
+| `--bg-loop/--no-bg-loop` | Loop background audio if shorter than the video | enabled |
+| `--audio-mode` | overlap (mix-in) or extend (pad with frozen frames + transition) | overlap |
+| `--audio-transition` / `--audio-transition-duration` | xfade transition for extend mode | slideleft / 0.5 |
+| `--custom-caption-text` | Text shown at the start of the video | None |
+| `--custom-caption-duration` / `-position` / `-color` / `-font-size` | Custom caption styling | 3.0 / center / #FFFFFF / 80 |
 
 ### `extract`
 
@@ -75,14 +89,15 @@ python cli.py extract --input long_video.mp4 \
 | `--sort-by-rating` | Sort clips by LLM rating | False |
 | `--add-captions` | Automatically caption extracted clips | False |
 | `--whisper-model` | WhisperX model | `large-v3` |
-| `--separate-clips` | Save clips as separate files | False |
+| `--separate-clips` | Save clips as separate files (otherwise they are concatenated into one video) | False |
 | `--use-openrouter` | Use OpenRouter API | False |
-| `--openrouter-key` | OpenRouter API key | `OPENROUTER_API_KEY` env |
+| `--openrouter-key` | OpenRouter API key (prefer the `OPENROUTER_API_KEY` env var / `.env`; command-line args are visible to other processes) | `OPENROUTER_API_KEY` env |
 | `--openrouter-model` | OpenRouter model | `config.OPENROUTER_MODEL` |
 | `--caption-position` | Caption position for extracted clips | None |
 | `--single-color` | Single caption color | False |
 | `--max-words` | Maximum words per caption | `config.MAX_WORDS_PER_CAPTION` |
 | `--no-punctuation` | Remove punctuation | False |
+| `--word-highlight/--no-word-highlight` | Highlight the actively spoken word inside each caption | `config.WORD_HIGHLIGHT` (on) |
 | `--single-pass` | Extract + caption in one ffmpeg pass (faster) | False |
 | `--diarize` | Enable speaker diarization | False |
 | `--speaker-colors` | JSON mapping speaker IDs to hex colors | None |
@@ -90,10 +105,11 @@ python cli.py extract --input long_video.mp4 \
 | `--skip-first-seconds` | Skip first N seconds of video | 0 |
 | `--avoid-previous-clips` | Tell LLM to avoid previously found clips | False |
 | `--eliminate-previous-clips` | Programmatically filter out clips overlapping with history | False |
+| `--smart-crop/--no-smart-crop` | Keep faces / the active speaker in frame instead of center-cropping | `config.SMART_CROP` (off) |
 | `--intro-audio` | Audio file played at start of each clip | None |
 | `--outro-audio` | Audio file played at end of each clip | None |
 | `--bg-audio` | Background audio file (single) | None |
-| `--bg-audio-paths` | Background audio files (sequential, JSON list) | None |
+| `--bg-audio-paths` | Background audio files (comma-separated, played sequentially) | None |
 | `--bg-volume` | Background audio volume (0.0-1.0) | 0.15 |
 | `--bg-loop` | Loop background audio if shorter than clip | False |
 | `--audio-mode` | Audio mode: overlap (mix-in) or extend (pad clip) | overlap |
@@ -114,3 +130,5 @@ python cli.py extract --input long_video.mp4 \
 - `extract` with `--single-pass` uses a single ffmpeg call per clip (seek + extract + burn subtitles + encode).
 - `--diarize` requires a HuggingFace token and accepted conditions for [pyannote/speaker-diarization-community-1](https://hf.co/pyannote/speaker-diarization-community-1).
 - NVENC GPU encoding is used automatically when CUDA is available.
+- Ollama requests use a `num_ctx` of `config.LLM_NUM_CTX` (16384) so long transcript chunks are not silently truncated.
+- `process` handles multiple videos in parallel when `MAX_NUMBER_OF_PROCESSES > 1`; a failing video is reported and the rest continue (exit code 1 if any failed).

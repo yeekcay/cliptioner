@@ -1,5 +1,7 @@
 """Render captions using ffmpeg directly (no full MoviePy caption overlay)."""
 
+import functools
+import json
 import os
 import shutil
 import subprocess
@@ -29,19 +31,23 @@ from config import (
     BACKGROUND_AUDIO_PATHS,
     BACKGROUND_AUDIO_VOLUME,
     BACKGROUND_AUDIO_LOOP,
-    AUDIO_MODE,
-    AUDIO_TRANSITION,
-    AUDIO_TRANSITION_DURATION,
     get_speaker_color,
 )
 from modules.captioner.caption_groups import get_caption_groups
 
 
 def _get_ffprobe_exe() -> str:
-    """Return the ffprobe executable path, preferring system ffprobe."""
+    """Return the ffprobe executable path, checking PATH and alongside ffmpeg."""
     ffprobe = shutil.which('ffprobe')
     if ffprobe:
         return ffprobe
+    try:
+        ffmpeg = _get_ffmpeg_exe()
+        candidate = os.path.join(os.path.dirname(ffmpeg), 'ffprobe.exe' if os.name == 'nt' else 'ffprobe')
+        if os.path.exists(candidate):
+            return candidate
+    except Exception:
+        pass
     raise FileNotFoundError('ffprobe not found. Install it or add it to PATH.')
 
 
@@ -51,7 +57,9 @@ def _get_audio_duration(ffprobe: str, audio_path: str) -> float:
         result = subprocess.run(
             [ffprobe, '-v', 'error', '-show_entries', 'format=duration',
              '-of', 'default=noprint_wrappers=1:nokey=1', audio_path],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+            stdin=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)
         )
         return float(result.stdout.strip())
     except Exception:
@@ -65,10 +73,10 @@ def _resolve_bg_paths(bg_path: str = None, bg_paths: list = None) -> list:
         paths.extend(bg_paths)
     if bg_path:
         paths.append(bg_path)
-    if not paths and BACKGROUND_AUDIO_PATHS:
-        paths.extend(BACKGROUND_AUDIO_PATHS)
-    if not paths and BACKGROUND_AUDIO_PATH:
-        paths.append(BACKGROUND_AUDIO_PATH)
+    if not paths and config.BACKGROUND_AUDIO_PATHS:
+        paths.extend(config.BACKGROUND_AUDIO_PATHS)
+    if not paths and config.BACKGROUND_AUDIO_PATH:
+        paths.append(config.BACKGROUND_AUDIO_PATH)
     return [p for p in paths if p and os.path.exists(p)]
 
 
@@ -95,10 +103,11 @@ def _get_ffmpeg_exe() -> str:
     raise FileNotFoundError('ffmpeg not found. Install it or add it to PATH.')
 
 
+@functools.lru_cache(maxsize=None)
 def _encoder_available(ffmpeg: str, encoder: str) -> bool:
     """Check whether ffmpeg supports the requested encoder."""
     try:
-        result = subprocess.run([ffmpeg, '-encoders'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+        result = subprocess.run([ffmpeg, '-encoders'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False, stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         return encoder in result.stdout
     except Exception:
         return False
@@ -106,7 +115,7 @@ def _encoder_available(ffmpeg: str, encoder: str) -> bool:
 
 def _detect_video_codec(ffmpeg: str) -> str:
     """Pick h264_nvenc only if GPU encoding is enabled and the encoder exists."""
-    if USE_GPU_ENCODING and _encoder_available(ffmpeg, VIDEO_CODEC_NVENC):
+    if config.USE_GPU_ENCODING and _encoder_available(ffmpeg, VIDEO_CODEC_NVENC):
         return VIDEO_CODEC_NVENC
     return VIDEO_CODEC_CPU
 
@@ -147,20 +156,28 @@ def _generate_ass(
     fonts_dir: str,
     output_path: str,
     custom_caption: dict = None,
+    word_highlight: bool = None,
 ) -> str:
     """Generate an ASS subtitle file for the given captions.
 
     Args:
         custom_caption: Optional dict with keys: text, duration, position, color, font_size.
                         If provided, adds an extra Dialogue line at the start of the video.
+        word_highlight: Highlight the actively spoken word inside each caption group.
     """
+    if word_highlight is None:
+        word_highlight = getattr(config, 'WORD_HIGHLIGHT', True)
+    highlight_color = _ass_color(getattr(config, 'WORD_HIGHLIGHT_COLOR', '#FFD700'))
+
     width, height = resolution
     font_name = _detect_font_name()
     font_size = FONT_SIZE
     outline = FONT_BORDER_WEIGHT
     default_color = _ass_color(DEFAULT_SPEAKER_COLOR)
     outline_color = '&H00000000'
-    back_color = '&H00000000'
+    back_color = '&H80000000'  # 50% translucent drop shadow for readability
+    shadow_depth = 3
+    margin_lr = 60  # safe side margins clear of Shorts/TikTok/Reels UI overlays
 
     # Determine alignment and vertical margin
     position = caption_position or ''
@@ -197,7 +214,7 @@ def _generate_ass(
         '',
         '[V4+ Styles]',
         'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
-        f'Style: Default,{font_name},{font_size},{default_color},&H000000FF,{outline_color},{back_color},0,0,0,0,100,100,0,0,1,{outline},0,2,40,40,40,0',
+        f'Style: Default,{font_name},{font_size},{default_color},&H000000FF,{outline_color},{back_color},0,0,0,0,100,100,0,0,1,{outline},{shadow_depth},2,{margin_lr},{margin_lr},40,0',
     ]
 
     # Add custom caption style if needed
@@ -207,7 +224,7 @@ def _generate_ass(
         cc_color = _ass_color(custom_caption.get('color', '#FFFFFF'))
         custom_style_name = 'CustomCaption'
         lines.append(
-            f'Style: {custom_style_name},{font_name},{cc_font_size},{cc_color},&H000000FF,{outline_color},{back_color},1,0,0,0,100,100,0,0,1,{outline},0,2,40,40,40,0'
+            f'Style: {custom_style_name},{font_name},{cc_font_size},{cc_color},&H000000FF,{outline_color},{back_color},1,0,0,0,100,100,0,0,1,{outline},{shadow_depth},2,{margin_lr},{margin_lr},40,0'
         )
 
     lines.extend([
@@ -263,14 +280,47 @@ def _generate_ass(
             speaker = None
         color = _ass_color(get_speaker_color(speaker))
 
-        h_start = _format_ass_time(start)
-        h_end = _format_ass_time(end)
-        escaped_text = _ass_escape(text)
+        words = cap.get('words') if word_highlight else None
+        if words and len(words) >= 2:
+            # Partition [start, end] into adjacent non-overlapping per-word slices
+            # so libass highlights the actively spoken word with zero extra encode cost.
+            prefix = _ass_escape(cap.get('speaker_prefix', ''))
+            active_color = highlight_color if single_color else color
+            inactive_alpha = '&H28&' if single_color else '&H40&'
 
-        dialogue_text = f'{{\\an{alignment}\\1c{color}}}{escaped_text}'
-        lines.append(
-            f'Dialogue: 0,{h_start},{h_end},Default,,0,0,{margin_v},,{dialogue_text}'
-        )
+            boundaries = [start]
+            for idx_w in range(1, len(words)):
+                t_b = words[idx_w]['start']
+                t_b = max(boundaries[-1] + 0.02, min(t_b, end - 0.02 * (len(words) - idx_w)))
+                boundaries.append(t_b)
+            boundaries.append(end)
+
+            for idx_w in range(len(words)):
+                s_t, e_t = boundaries[idx_w], boundaries[idx_w + 1]
+                if e_t <= s_t:
+                    continue
+                parts = []
+                if prefix:
+                    parts.append(f'{{\\1c{color}\\1a&H00&\\b0\\fscx100\\fscy100}}{prefix}')
+                for j_w, w_obj in enumerate(words):
+                    w_esc = _ass_escape(w_obj['text'])
+                    if j_w == idx_w:
+                        parts.append(f'{{\\1c{active_color}\\1a&H00&\\b1\\fscx106\\fscy106}}{w_esc}')
+                    else:
+                        parts.append(f'{{\\1c{color}\\1a{inactive_alpha}\\b0\\fscx100\\fscy100}}{w_esc}')
+                dialogue_text = f'{{\\an{alignment}}}' + ' '.join(parts)
+                lines.append(
+                    f'Dialogue: 0,{_format_ass_time(s_t)},{_format_ass_time(e_t)},Default,,0,0,{margin_v},,{dialogue_text}'
+                )
+        else:
+            h_start = _format_ass_time(start)
+            h_end = _format_ass_time(end)
+            escaped_text = _ass_escape(text)
+            pop = '\\b1' if (word_highlight and words) else ''
+            dialogue_text = f'{{\\an{alignment}\\1c{color}{pop}\\fad(25,25)}}{escaped_text}'
+            lines.append(
+                f'Dialogue: 0,{h_start},{h_end},Default,,0,0,{margin_v},,{dialogue_text}'
+            )
 
     with open(output_path, 'w', encoding='utf-8') as f:
         f.write('\n'.join(lines))
@@ -351,26 +401,51 @@ def _format_ass_time(seconds: float) -> str:
     return f'{hours}:{minutes:02d}:{secs:02d}.{centis:02d}'
 
 
-def _build_filter(width: int, height: int, ass_path: str, fonts_dir: str) -> str:
-    """Build the ffmpeg video filter chain."""
-    # Use absolute paths with forward slashes for ffmpeg filter parser.
-    # On Windows, escape colons in drive letters (C:\\ -> C\:) and backslashes.
-    def _ffmpeg_path(p):
-        p = os.path.abspath(p)
-        # Replace backslashes with forward slashes
-        p = p.replace(os.sep, '/')
-        # Escape colons for ffmpeg filter syntax (e.g. C:/ -> C\:/)
-        p = p.replace(':', '\\:')
-        return p
-    ass_path = _ffmpeg_path(ass_path)
-    fonts_dir = _ffmpeg_path(fonts_dir)
-    # Scale to cover the target, then center crop. Then burn subtitles.
+def _ffmpeg_filter_path(p: str) -> str:
+    """Absolute path with forward slashes and escaped colons (C:/ -> C\\:/) for ffmpeg filter syntax."""
+    return os.path.abspath(p).replace(os.sep, '/').replace(':', '\\:')
+
+
+def _scale_crop(width: int, height: int, crop_x: str = None) -> str:
+    """Scale to cover the target, then crop. crop_x is an ffmpeg expression (default: centered)."""
+    x = f"'{crop_x}'" if crop_x else f'(iw-{width})/2'
     return (
         f"scale={width}:{height}:force_original_aspect_ratio=increase,"
-        f"crop={width}:{height}:(iw-{width})/2:(ih-{height})/2,"
-        f"setsar=1,"
-        f"subtitles='{ass_path}':fontsdir='{fonts_dir}'"
+        f"crop={width}:{height}:{x}:(ih-{height})/2,"
+        f"setsar=1"
     )
+
+
+def _build_filter(width: int, height: int, ass_path: str = None, fonts_dir: str = None, crop_x: str = None) -> str:
+    """Build the ffmpeg video filter chain: scale/crop, then burn subtitles (if any)."""
+    vf = _scale_crop(width, height, crop_x)
+    if ass_path:
+        vf += f",subtitles='{_ffmpeg_filter_path(ass_path)}':fontsdir='{_ffmpeg_filter_path(fonts_dir)}'"
+    return vf
+
+
+def _probe_video(video_path: str) -> Dict:
+    """Return duration, frame rate (as ffmpeg rational string) and size of a video."""
+    info = {'duration': 0.0, 'fps': '30', 'width': 0, 'height': 0}
+    try:
+        result = subprocess.run(
+            [_get_ffprobe_exe(), '-v', 'error', '-select_streams', 'v:0',
+             '-show_entries', 'stream=width,height,r_frame_rate:format=duration', '-of', 'json', video_path],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+            stdin=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+        )
+        data = json.loads(result.stdout)
+        stream = (data.get('streams') or [{}])[0]
+        info['duration'] = float(data.get('format', {}).get('duration') or 0.0)
+        info['width'] = int(stream.get('width') or 0)
+        info['height'] = int(stream.get('height') or 0)
+        rate = stream.get('r_frame_rate') or '30'
+        if rate not in ('0/0', '0'):
+            info['fps'] = rate
+    except Exception as e:
+        logging.warning(f'Could not probe video {video_path}: {e}')
+    return info
 
 
 def _encoding_args(video_codec: str) -> List[str]:
@@ -380,8 +455,8 @@ def _encoding_args(video_codec: str) -> List[str]:
         args = ['-c:v', 'h264_nvenc', '-preset', 'p4', '-tune', 'hq', '-rc', 'vbr', '-cq', '20', '-b:v', '0']
     else:
         args = ['-c:v', 'libx264', '-crf', '23']
-        if ENCODING_PRESET:
-            args += ['-preset', ENCODING_PRESET]
+        if config.ENCODING_PRESET:
+            args += ['-preset', config.ENCODING_PRESET]
     return args
 
 
@@ -405,10 +480,10 @@ def _build_audio_filter(
     Returns:
         (filter_complex_audio_part, extra_input_args, temp_files)
     """
-    intro_path = intro_path or INTRO_AUDIO_PATH
-    outro_path = outro_path or OUTRO_AUDIO_PATH
-    bg_volume = bg_volume if bg_volume is not None else BACKGROUND_AUDIO_VOLUME
-    bg_loop = bg_loop if bg_loop is not None else BACKGROUND_AUDIO_LOOP
+    intro_path = intro_path or config.INTRO_AUDIO_PATH
+    outro_path = outro_path or config.OUTRO_AUDIO_PATH
+    bg_volume = bg_volume if bg_volume is not None else config.BACKGROUND_AUDIO_VOLUME
+    bg_loop = bg_loop if bg_loop is not None else config.BACKGROUND_AUDIO_LOOP
 
     resolved_bg_paths = _resolve_bg_paths(bg_path, bg_paths)
 
@@ -418,11 +493,10 @@ def _build_audio_filter(
     extra_inputs = []
     filter_parts = []
     temp_files = []
-    mix_inputs = ['[0:a]']
     input_idx = 1
 
     # Normalize clip audio
-    filter_parts.append('[0:a]aformat=fltp:44100[clip_a]')
+    filter_parts.append('[0:a]aformat=fltp:44100,asetpts=PTS-STARTPTS[clip_a]')
     mix_inputs = ['[clip_a]']
 
     # Get audio durations for delay calculations
@@ -441,33 +515,18 @@ def _build_audio_filter(
     # Intro: play at start (delay=0), overlap with clip audio
     if intro_path and os.path.exists(intro_path):
         extra_inputs.extend(['-i', intro_path])
-        filter_parts.append(
-            f'[{input_idx}:a]aformat=fltp:44100,adelay=0|0[intro_d]'
-        )
+        filter_parts.append(f'[{input_idx}:a]aformat=fltp:44100,asetpts=PTS-STARTPTS[intro_d]')
         mix_inputs.append('[intro_d]')
         input_idx += 1
 
     # BG: play after intro, before outro, at reduced volume (loops sequence if enabled)
     if resolved_bg_paths:
-        if len(resolved_bg_paths) == 1:
-            if bg_loop:
-                extra_inputs.extend(['-stream_loop', '-1', '-i', resolved_bg_paths[0]])
-            else:
-                extra_inputs.extend(['-i', resolved_bg_paths[0]])
-        else:
-            bg_list_path = _create_bg_concat_list(resolved_bg_paths)
-            temp_files.append(bg_list_path)
-            concat_args = ['-f', 'concat', '-safe', '0']
-            if bg_loop:
-                concat_args.extend(['-stream_loop', '-1'])
-            concat_args.extend(['-i', bg_list_path])
-            extra_inputs.extend(concat_args)
+        extra_inputs.extend(_bg_input_args(resolved_bg_paths, bg_loop, temp_files))
         bg_delay_ms = int(intro_dur * 1000)
-        bg_end = duration - outro_dur
-        bg_play_duration = max(0.1, bg_end - intro_dur)
+        bg_play_duration = max(0.1, duration - outro_dur - intro_dur)
         filter_parts.append(
-            f'[{input_idx}:a]aformat=fltp:44100,volume={bg_volume},'
-            f'atrim=duration={bg_play_duration:.3f},adelay={bg_delay_ms}|{bg_delay_ms}[bg_d]'
+            f'[{input_idx}:a]aformat=fltp:44100,asetpts=PTS-STARTPTS,volume={bg_volume},'
+            f'atrim=duration={bg_play_duration:.3f},adelay=delays={bg_delay_ms}:all=1,asetpts=N/SR/TB[bg_d]'
         )
         mix_inputs.append('[bg_d]')
         input_idx += 1
@@ -477,20 +536,27 @@ def _build_audio_filter(
         extra_inputs.extend(['-i', outro_path])
         outro_delay_ms = max(0, int((duration - outro_dur) * 1000))
         filter_parts.append(
-            f'[{input_idx}:a]aformat=fltp:44100,adelay={outro_delay_ms}|{outro_delay_ms}[outro_d]'
+            f'[{input_idx}:a]aformat=fltp:44100,asetpts=PTS-STARTPTS,adelay=delays={outro_delay_ms}:all=1,asetpts=N/SR/TB[outro_d]'
         )
         mix_inputs.append('[outro_d]')
         input_idx += 1
 
-    # Mix all audio streams
-    n_inputs = len(mix_inputs)
-    mix_str = ''.join(mix_inputs)
+    # Mix all audio streams (normalize=0 keeps speech at full volume)
     filter_parts.append(
-        f'{mix_str}amix=inputs={n_inputs}:duration=first:dropout_transition=0[aout]'
+        f'{"".join(mix_inputs)}amix=inputs={len(mix_inputs)}:duration=first:dropout_transition=0:normalize=0,asetpts=N/SR/TB[aout]'
     )
 
-    audio_filter = ';'.join(filter_parts)
-    return audio_filter, extra_inputs, temp_files
+    return ';'.join(filter_parts), extra_inputs, temp_files
+
+
+def _bg_input_args(bg_paths: list, bg_loop: bool, temp_files: list) -> List[str]:
+    """ffmpeg input args for one or more (optionally looped) background audio files."""
+    loop_args = ['-stream_loop', '-1'] if bg_loop else []
+    if len(bg_paths) == 1:
+        return [*loop_args, '-i', bg_paths[0]]
+    bg_list_path = _create_bg_concat_list(bg_paths)
+    temp_files.append(bg_list_path)
+    return ['-f', 'concat', '-safe', '0', *loop_args, '-i', bg_list_path]
 
 
 def _build_extend_filter(
@@ -498,6 +564,7 @@ def _build_extend_filter(
     duration: float,
     width: int,
     height: int,
+    fps: str,
     intro_path: str = None,
     outro_path: str = None,
     bg_path: str = None,
@@ -506,20 +573,26 @@ def _build_extend_filter(
     bg_loop: bool = None,
     transition: str = None,
     transition_duration: float = None,
+    intro_crop_x: str = None,
+    outro_crop_x: str = None,
 ) -> Tuple[str, List[str], float, List[str]]:
     """Build ffmpeg filter_complex for extend mode with xfade transitions.
 
-    Timeline: [frozen frame + intro audio] ->xfade-> [clip + bg audio] ->xfade-> [frozen frame + outro audio]
+    Timeline: [frozen first frame + intro audio] ->xfade-> [clip + bg audio] ->xfade-> [frozen last frame + outro audio]
+
+    With I/D/O = intro/clip/outro durations and td = transition duration, the clip starts at
+    I - td, the outro transition starts at (clip start) + D - td, and the total is
+    I + D + O - td * (number of transitions).
 
     Returns:
         (filter_complex, extra_input_args, total_duration, temp_files)
     """
-    intro_path = intro_path or INTRO_AUDIO_PATH
-    outro_path = outro_path or OUTRO_AUDIO_PATH
-    bg_volume = bg_volume if bg_volume is not None else BACKGROUND_AUDIO_VOLUME
-    bg_loop = bg_loop if bg_loop is not None else BACKGROUND_AUDIO_LOOP
-    transition = transition or AUDIO_TRANSITION
-    transition_duration = transition_duration if transition_duration is not None else AUDIO_TRANSITION_DURATION
+    intro_path = intro_path or config.INTRO_AUDIO_PATH
+    outro_path = outro_path or config.OUTRO_AUDIO_PATH
+    bg_volume = bg_volume if bg_volume is not None else config.BACKGROUND_AUDIO_VOLUME
+    bg_loop = bg_loop if bg_loop is not None else config.BACKGROUND_AUDIO_LOOP
+    transition = transition or config.AUDIO_TRANSITION
+    transition_duration = transition_duration if transition_duration is not None else config.AUDIO_TRANSITION_DURATION
 
     resolved_bg_paths = _resolve_bg_paths(bg_path, bg_paths)
 
@@ -528,7 +601,6 @@ def _build_extend_filter(
     temp_files = []
     input_idx = 1  # input 0 is the video
 
-    # Get audio durations
     intro_dur = 0.0
     outro_dur = 0.0
     try:
@@ -540,117 +612,219 @@ def _build_extend_filter(
     except Exception as e:
         logging.warning(f'Could not get audio durations via ffprobe: {e}')
 
-    # Apply video filter to main video (scale, crop, subtitles) -> [vmain]
-    filter_parts.append(f'{vf}[vmain]')
+    # Clamp the transition so it never exceeds any segment it overlaps
+    limits = [transition_duration, duration / 2] + [d for d in (intro_dur, outro_dur) if d > 0]
+    td = max(0.04, min(limits))
 
-    # Create frozen first frame for intro
+    main_start = intro_dur - td if intro_dur > 0 else 0.0
+    outro_start = main_start + duration - td
+    total_duration = outro_start + outro_dur if outro_dur > 0 else main_start + duration
+
+    normalize = f'fps={fps},format=yuv420p,settb=AVTB'
+
+    # Main video (scale, crop, subtitles)
+    filter_parts.append(f'{vf},{normalize}[vmain]')
+
+    # Frozen first frame for intro, frozen last frame for outro (cloned at the source frame rate)
     if intro_dur > 0:
         filter_parts.append(
-            f'[0:v]trim=duration=0.04,setpts=PTS-STARTPTS,'
-            f'loop=loop={int(intro_dur*25)-1}:size=1:start=0,'
-            f'scale={width}:{height}:force_original_aspect_ratio=increase,'
-            f'crop={width}:{height}:(iw-{width})/2:(ih-{height})/2,setsar=1[vintro]'
+            f'[0:v]trim=end_frame=1,setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration={intro_dur:.3f},'
+            f'{_scale_crop(width, height, intro_crop_x)},{normalize}[vintro]'
         )
-
-    # Create frozen last frame for outro
     if outro_dur > 0:
-        last_frame_time = max(0, duration - 0.04)
+        last_frame_time = max(0.0, duration - 0.1)
         filter_parts.append(
-            f'[0:v]trim=start={last_frame_time:.3f}:duration=0.04,setpts=PTS-STARTPTS,'
-            f'loop=loop={int(outro_dur*25)-1}:size=1:start=0,'
-            f'scale={width}:{height}:force_original_aspect_ratio=increase,'
-            f'crop={width}:{height}:(iw-{width})/2:(ih-{height})/2,setsar=1[voutro]'
+            f'[0:v]trim=start={last_frame_time:.3f},setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration={outro_dur:.3f},'
+            f'{_scale_crop(width, height, outro_crop_x)},{normalize}[voutro]'
         )
 
-    # Build video chain with xfade transitions
-    video_labels = []
-    video_offsets = []
-
+    current = '[vmain]'
     if intro_dur > 0:
-        video_labels.append('[vintro]')
-        video_offsets.append(intro_dur - transition_duration if intro_dur > transition_duration else intro_dur)
-
-    video_labels.append('[vmain]')
+        filter_parts.append(
+            f'[vintro][vmain]xfade=transition={transition}:duration={td:.3f}:offset={main_start:.3f}[vx1]'
+        )
+        current = '[vx1]'
     if outro_dur > 0:
-        if intro_dur > 0:
-            main_offset = intro_dur + duration - transition_duration
-        else:
-            main_offset = duration - transition_duration
-        video_offsets.append(main_offset)
-    else:
-        video_offsets.append(None)
-
-    if outro_dur > 0:
-        video_labels.append('[voutro]')
-
-    # Chain xfade transitions
-    current_label = video_labels[0]
-    for i in range(1, len(video_labels)):
-        offset = video_offsets[i - 1] if i - 1 < len(video_offsets) else None
-        if offset is not None:
-            xfade_offset = max(0, offset)
-            filter_parts.append(
-                f'{current_label}{video_labels[i]}xfade=transition={transition}:duration={transition_duration}:offset={xfade_offset:.3f}[vxfade{i}]'
-            )
-            current_label = f'[vxfade{i}]'
-
-    filter_parts.append(f'{current_label}format=yuv420p[vout]')
+        filter_parts.append(
+            f'{current}[voutro]xfade=transition={transition}:duration={td:.3f}:offset={outro_start:.3f}[vx2]'
+        )
+        current = '[vx2]'
+    filter_parts.append(f'{current}trim=duration={total_duration:.3f},format=yuv420p[vout]')
 
     # --- Audio chain ---
-    filter_parts.append('[0:a]aformat=fltp:44100[clip_a]')
+    main_delay_ms = int(main_start * 1000)
+    filter_parts.append(f'[0:a]aformat=fltp:44100,asetpts=PTS-STARTPTS,adelay=delays={main_delay_ms}:all=1,asetpts=N/SR/TB[clip_a]')
     audio_parts = ['[clip_a]']
 
-    # Intro audio (no delay, plays at start)
-    if intro_path and os.path.exists(intro_path) and intro_dur > 0:
+    if intro_dur > 0:
         extra_inputs.extend(['-i', intro_path])
-        filter_parts.append(f'[{input_idx}:a]aformat=fltp:44100[intro_a]')
+        filter_parts.append(f'[{input_idx}:a]aformat=fltp:44100,asetpts=PTS-STARTPTS[intro_a]')
         audio_parts.append('[intro_a]')
         input_idx += 1
 
-    # BG audio (loops sequence if enabled, plays during clip portion only)
+    # BG audio plays during the clip portion only
     if resolved_bg_paths:
-        if len(resolved_bg_paths) == 1:
-            if bg_loop:
-                extra_inputs.extend(['-stream_loop', '-1', '-i', resolved_bg_paths[0]])
-            else:
-                extra_inputs.extend(['-i', resolved_bg_paths[0]])
-        else:
-            bg_list_path = _create_bg_concat_list(resolved_bg_paths)
-            temp_files.append(bg_list_path)
-            concat_args = ['-f', 'concat', '-safe', '0']
-            if bg_loop:
-                concat_args.extend(['-stream_loop', '-1'])
-            concat_args.extend(['-i', bg_list_path])
-            extra_inputs.extend(concat_args)
-        bg_delay_ms = int(intro_dur * 1000)
-        bg_play_duration = max(0.1, duration)
+        extra_inputs.extend(_bg_input_args(resolved_bg_paths, bg_loop, temp_files))
         filter_parts.append(
-            f'[{input_idx}:a]aformat=fltp:44100,volume={bg_volume},'
-            f'atrim=duration={bg_play_duration:.3f},adelay={bg_delay_ms}|{bg_delay_ms}[bg_a]'
+            f'[{input_idx}:a]aformat=fltp:44100,asetpts=PTS-STARTPTS,volume={bg_volume},'
+            f'atrim=duration={max(0.1, duration):.3f},adelay=delays={main_delay_ms}:all=1,asetpts=N/SR/TB[bg_a]'
         )
         audio_parts.append('[bg_a]')
         input_idx += 1
 
-    # Outro audio (delayed to play after clip)
-    if outro_path and os.path.exists(outro_path) and outro_dur > 0:
+    if outro_dur > 0:
         extra_inputs.extend(['-i', outro_path])
-        outro_delay_ms = int((intro_dur + duration) * 1000)
+        outro_delay_ms = int(outro_start * 1000)
         filter_parts.append(
-            f'[{input_idx}:a]aformat=fltp:44100,adelay={outro_delay_ms}|{outro_delay_ms}[outro_a]'
+            f'[{input_idx}:a]aformat=fltp:44100,asetpts=PTS-STARTPTS,adelay=delays={outro_delay_ms}:all=1,asetpts=N/SR/TB[outro_a]'
         )
         audio_parts.append('[outro_a]')
         input_idx += 1
 
-    # Mix all audio
-    n_audio = len(audio_parts)
-    audio_mix_str = ''.join(audio_parts)
     filter_parts.append(
-        f'{audio_mix_str}amix=inputs={n_audio}:duration=first:dropout_transition=0[aout]'
+        f'{"".join(audio_parts)}amix=inputs={len(audio_parts)}:duration=longest:dropout_transition=0:normalize=0,'
+        f'atrim=duration={total_duration:.3f},asetpts=N/SR/TB[aout]'
     )
 
-    filter_complex = ';'.join(filter_parts)
-    total_duration = intro_dur + duration + outro_dur
-    return filter_complex, extra_inputs, total_duration, temp_files
+    return ';'.join(filter_parts), extra_inputs, total_duration, temp_files
+
+
+def _run_ffmpeg(build_cmd, video_codec: str, output_path: str) -> None:
+    """Run an ffmpeg command, retrying with the CPU encoder if NVENC fails."""
+    run_kwargs = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, text=True, encoding='utf-8', errors='replace', stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    try:
+        subprocess.run(build_cmd(video_codec), **run_kwargs)
+    except subprocess.CalledProcessError as e:
+        logging.error(f'ffmpeg failed with exit code {e.returncode}')
+        logging.error(f'ffmpeg stderr: {(e.stderr or "")[-3000:]}')
+        if video_codec != VIDEO_CODEC_NVENC:
+            raise
+        logging.warning('NVENC render failed; retrying with CPU encoder (libx264)...')
+        subprocess.run(build_cmd(VIDEO_CODEC_CPU), **run_kwargs)
+        logging.info(f'✅ Rendered with CPU fallback: {output_path}')
+        return
+    logging.info(f'✅ Rendered: {output_path}')
+
+
+def _plan_smart_crop(video_path: str, ffmpeg: str, info: Dict, start: float, duration: float, words: List[Dict]):
+    """Run smart-crop analysis; returns shots or None (falls back to center crop on any problem)."""
+    try:
+        from modules.captioner.smart_crop import plan_shots
+    except ImportError:
+        logging.warning('Smart crop requires opencv-python-headless (pip install opencv-python-headless); using center crop')
+        return None
+    try:
+        logging.info('Smart crop: analysing faces...')
+        return plan_shots(video_path, ffmpeg, (info['width'], info['height']), start, duration, words)
+    except Exception as e:
+        logging.warning(f'Smart crop failed ({type(e).__name__}: {e}); using center crop')
+        return None
+
+
+def _render_video(
+    video_path: str,
+    output_path: str,
+    captions: List[Dict],
+    words: List[Dict],
+    clip_start: float = None,
+    clip_duration: float = None,
+    caption_position: str = None,
+    single_color: bool = False,
+    resolution: Tuple[int, int] = None,
+    intro_audio: str = None,
+    outro_audio: str = None,
+    bg_audio: str = None,
+    bg_audio_paths: list = None,
+    bg_volume: float = None,
+    bg_loop: bool = None,
+    custom_caption: dict = None,
+    smart_crop: bool = False,
+    word_highlight: bool = None,
+) -> str:
+    """Shared ffmpeg render: (optional seek) -> scale/crop -> subtitles -> audio overlays -> encode."""
+    width, height = resolution or config.FULL_RESOLUTION
+    temp_files = []
+    try:
+        ass_path = None
+        if captions or (custom_caption and custom_caption.get('text')):
+            ass_fd, ass_path = tempfile.mkstemp(suffix='.ass', prefix='captions_')
+            os.close(ass_fd)
+            temp_files.append(ass_path)
+            if captions:
+                _generate_ass(captions, caption_position=caption_position, single_color=single_color,
+                              resolution=(width, height), fonts_dir=FONTS_DIR, output_path=ass_path,
+                              custom_caption=custom_caption, word_highlight=word_highlight)
+            else:
+                _generate_custom_caption_ass(custom_caption, resolution=(width, height),
+                                             fonts_dir=FONTS_DIR, output_path=ass_path)
+
+        ffmpeg = _get_ffmpeg_exe()
+        video_codec = _detect_video_codec(ffmpeg)
+        if video_codec == VIDEO_CODEC_CPU and config.USE_GPU_ENCODING:
+            logging.warning('h264_nvenc not available; falling back to libx264 CPU encoding')
+
+        info = _probe_video(video_path)
+        duration = clip_duration if clip_duration is not None else info['duration']
+
+        shots = _plan_smart_crop(video_path, ffmpeg, info, clip_start or 0.0, duration, words) if smart_crop else None
+        crop_x = intro_x = outro_x = None
+        if shots:
+            from modules.captioner.smart_crop import shots_to_crop_x, constant_crop_x
+            crop_x = shots_to_crop_x(shots)
+            intro_x, outro_x = constant_crop_x(shots[0][1]), constant_crop_x(shots[-1][1])
+
+        vf = _build_filter(width, height, ass_path, FONTS_DIR, crop_x)
+
+        # Input seeking (-ss/-t before -i) is fast and frame-accurate when re-encoding
+        input_args = ['-i', video_path]
+        if clip_start is not None:
+            input_args = ['-ss', f'{clip_start:.3f}', '-t', f'{duration:.3f}', *input_args]
+
+        use_extend = (config.AUDIO_MODE == 'extend' and
+                      any(p and os.path.exists(p) for p in [
+                          intro_audio or config.INTRO_AUDIO_PATH,
+                          outro_audio or config.OUTRO_AUDIO_PATH]))
+
+        if use_extend:
+            filter_complex, audio_inputs, _, tmp = _build_extend_filter(
+                vf, duration, width, height, info['fps'],
+                intro_audio, outro_audio, bg_audio, bg_audio_paths, bg_volume, bg_loop,
+                intro_crop_x=intro_x, outro_crop_x=outro_x,
+            )
+            filter_args = ['-filter_complex', filter_complex, '-map', '[vout]', '-map', '[aout]']
+        else:
+            audio_filter, audio_inputs, tmp = _build_audio_filter(
+                duration, intro_audio, outro_audio, bg_audio, bg_audio_paths, bg_volume, bg_loop
+            )
+            if audio_filter:
+                filter_args = ['-filter_complex', f'{vf}[v];{audio_filter}', '-map', '[v]', '-map', '[aout]']
+            else:
+                filter_args = ['-vf', vf]
+        temp_files.extend(tmp)
+
+        def build_cmd(codec):
+            return [
+                ffmpeg, '-y',
+                *input_args,
+                *audio_inputs,
+                *filter_args,
+                *_encoding_args(codec),
+                '-c:a', 'aac', '-b:a', '128k',
+                '-pix_fmt', 'yuv420p',
+                '-movflags', '+faststart',
+                output_path,
+            ]
+
+        logging.info(f'Rendering with ffmpeg ({video_codec}): {output_path}')
+        _run_ffmpeg(build_cmd, video_codec, output_path)
+        return output_path
+
+    finally:
+        for tmp in temp_files:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
 
 
 def render(
@@ -670,6 +844,8 @@ def render(
     bg_volume: float = None,
     bg_loop: bool = None,
     custom_caption: dict = None,
+    smart_crop: bool = False,
+    word_highlight: bool = None,
 ) -> str:
     """Render a captioned video using ffmpeg directly.
 
@@ -689,181 +865,30 @@ def render(
         bg_audio_paths: List of background audio files played sequentially.
         bg_volume: Background audio volume (0.0-1.0).
         bg_loop: If True, loop the bg audio sequence.
+        custom_caption: Optional intro caption dict (text, duration, position, color, font_size).
+        smart_crop: If True, keep faces / the active speaker in frame instead of center-cropping.
 
     Returns:
         output_path on success.
     """
-    if resolution is None:
-        resolution = config.FULL_RESOLUTION
-    width, height = resolution
-
     if background_path is not None:
         logging.warning('ffmpeg caption renderer does not support background videos; ignoring background')
 
-    # Build captions from word-level timestamps
     captions = get_caption_groups(
         transcription,
         max_words=max_words,
         remove_punctuation=remove_punctuation,
     )
-
     if not captions and not custom_caption:
-        logging.warning('No captions to render; copying input to output')
-        shutil.copy2(video_path, output_path)
-        return output_path
+        logging.warning('No captions to render; rendering without captions')
 
-    # Generate ASS file
-    ass_fd, ass_path = tempfile.mkstemp(suffix='.ass', prefix='captions_')
-    os.close(ass_fd)
-    try:
-        if captions:
-            _generate_ass(
-                captions,
-                caption_position=caption_position,
-                single_color=single_color,
-                resolution=resolution,
-                fonts_dir=FONTS_DIR,
-                output_path=ass_path,
-                custom_caption=custom_caption,
-            )
-        elif custom_caption:
-            _generate_custom_caption_ass(
-                custom_caption,
-                resolution=resolution,
-                fonts_dir=FONTS_DIR,
-                output_path=ass_path,
-            )
-
-        ffmpeg = _get_ffmpeg_exe()
-        video_codec = _detect_video_codec(ffmpeg)
-        if video_codec == VIDEO_CODEC_CPU and USE_GPU_ENCODING:
-            logging.warning('h264_nvenc not available; falling back to libx264 CPU encoding')
-        vf = _build_filter(width, height, ass_path, FONTS_DIR)
-
-        # Get video duration for audio filter
-        try:
-            ffprobe = _get_ffprobe_exe()
-            video_duration = _get_audio_duration(ffprobe, video_path)
-        except Exception:
-            video_duration = 0.0
-
-        use_extend = (config.AUDIO_MODE == 'extend' and
-                      any(p and os.path.exists(p) for p in [
-                          intro_audio or INTRO_AUDIO_PATH,
-                          outro_audio or OUTRO_AUDIO_PATH]))
-
-        temp_bg_files = []
-        if use_extend:
-            filter_complex, audio_inputs, _, temp_bg_files = _build_extend_filter(
-                vf, video_duration, width, height,
-                intro_audio, outro_audio, bg_audio, bg_audio_paths, bg_volume, bg_loop,
-            )
-            cmd = [
-                ffmpeg, '-y',
-                '-i', video_path,
-                *audio_inputs,
-                '-filter_complex', filter_complex,
-                '-map', '[vout]', '-map', '[aout]',
-                *_encoding_args(video_codec),
-                '-c:a', 'aac', '-b:a', '128k',
-                '-pix_fmt', 'yuv420p',
-                '-movflags', '+faststart',
-                output_path,
-            ]
-        else:
-            audio_filter, audio_inputs, temp_bg_files = _build_audio_filter(
-                video_duration, intro_audio, outro_audio, bg_audio, bg_audio_paths, bg_volume, bg_loop
-            )
-
-            if audio_filter:
-                filter_complex = f"{vf}[v];{audio_filter}"
-                cmd = [
-                    ffmpeg, '-y',
-                    '-i', video_path,
-                    *audio_inputs,
-                    '-filter_complex', filter_complex,
-                    '-map', '[v]', '-map', '[aout]',
-                    *_encoding_args(video_codec),
-                    '-c:a', 'aac', '-b:a', '128k',
-                    '-pix_fmt', 'yuv420p',
-                    '-movflags', '+faststart',
-                    output_path,
-                ]
-            else:
-                cmd = [
-                    ffmpeg, '-y',
-                    '-i', video_path,
-                    '-vf', vf,
-                    *_encoding_args(video_codec),
-                    '-c:a', 'aac', '-b:a', '128k',
-                    '-pix_fmt', 'yuv420p',
-                    '-movflags', '+faststart',
-                    output_path,
-                ]
-
-        logging.info(f'Rendering captioned video with ffmpeg ({video_codec}): {output_path}')
-        try:
-            subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, text=True)
-        except subprocess.CalledProcessError as e:
-            logging.error(f'ffmpeg failed with exit code {e.returncode}')
-            logging.error(f'ffmpeg stderr: {e.stderr}')
-            if video_codec == VIDEO_CODEC_NVENC:
-                logging.warning('NVENC render failed; retrying with CPU encoder (libx264)...')
-                video_codec = VIDEO_CODEC_CPU
-                if use_extend:
-                    cmd = [
-                        ffmpeg, '-y',
-                        '-i', video_path,
-                        *audio_inputs,
-                        '-filter_complex', filter_complex,
-                        '-map', '[vout]', '-map', '[aout]',
-                        *_encoding_args(video_codec),
-                        '-c:a', 'aac', '-b:a', '128k',
-                        '-pix_fmt', 'yuv420p',
-                        '-movflags', '+faststart',
-                        output_path,
-                    ]
-                elif audio_filter:
-                    cmd = [
-                        ffmpeg, '-y',
-                        '-i', video_path,
-                        *audio_inputs,
-                        '-filter_complex', filter_complex,
-                        '-map', '[v]', '-map', '[aout]',
-                        *_encoding_args(video_codec),
-                        '-c:a', 'aac', '-b:a', '128k',
-                        '-pix_fmt', 'yuv420p',
-                        '-movflags', '+faststart',
-                        output_path,
-                    ]
-                else:
-                    cmd = [
-                        ffmpeg, '-y',
-                        '-i', video_path,
-                        '-vf', vf,
-                        *_encoding_args(video_codec),
-                        '-c:a', 'aac', '-b:a', '128k',
-                        '-pix_fmt', 'yuv420p',
-                        '-movflags', '+faststart',
-                        output_path,
-                    ]
-                subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, text=True)
-                logging.info(f'✅ Rendered with CPU fallback: {output_path}')
-                return output_path
-            raise
-        logging.info(f'✅ Rendered: {output_path}')
-        return output_path
-
-    finally:
-        try:
-            os.remove(ass_path)
-        except FileNotFoundError:
-            pass
-        for tmp in temp_bg_files:
-            try:
-                os.remove(tmp)
-            except (FileNotFoundError, UnboundLocalError):
-                pass
+    return _render_video(
+        video_path, output_path, captions, transcription,
+        caption_position=caption_position, single_color=single_color, resolution=resolution,
+        intro_audio=intro_audio, outro_audio=outro_audio, bg_audio=bg_audio, bg_audio_paths=bg_audio_paths,
+        bg_volume=bg_volume, bg_loop=bg_loop, custom_caption=custom_caption, smart_crop=smart_crop,
+        word_highlight=word_highlight,
+    )
 
 
 def render_clip(
@@ -884,6 +909,8 @@ def render_clip(
     bg_volume: float = None,
     bg_loop: bool = None,
     custom_caption: dict = None,
+    smart_crop: bool = False,
+    word_highlight: bool = None,
 ) -> str:
     """Extract a clip from a video and burn captions in a single ffmpeg pass.
 
@@ -908,14 +935,12 @@ def render_clip(
         bg_audio_paths: List of background audio files played sequentially.
         bg_volume: Background audio volume (0.0-1.0).
         bg_loop: If True, loop the bg audio sequence.
+        custom_caption: Optional intro caption dict (text, duration, position, color, font_size).
+        smart_crop: If True, keep faces / the active speaker in frame instead of center-cropping.
 
     Returns:
         output_path on success.
     """
-    if resolution is None:
-        resolution = config.FULL_RESOLUTION
-    width, height = resolution
-
     # Slice transcription to clip range and adjust timestamps to start from 0
     # Skip words that started more than 0.3s before the clip to avoid captions
     # appearing before their audio is actually heard in the clip.
@@ -934,7 +959,7 @@ def render_clip(
                 )
                 clip_transcription.append(adjusted)
         elif 'start' in word_data:
-            ss, se = word_data.get('start', 0), word_data.get('end', ss)
+            ss, se = word_data.get('start', 0), word_data.get('end', word_data.get('start', 0))
             if ss < clip_end and se > clip_start:
                 if ss < clip_start - boundary_tolerance:
                     continue
@@ -946,176 +971,22 @@ def render_clip(
     if not clip_transcription:
         logging.warning(f'No transcription for clip {clip_start:.1f}-{clip_end:.1f}s; extracting without captions')
 
-    # Build captions from sliced transcription
     captions = get_caption_groups(
         clip_transcription,
         max_words=max_words,
         remove_punctuation=remove_punctuation,
     )
 
-    # Generate ASS file (even if empty, we still need the filter for scale/crop)
-    ass_fd, ass_path = tempfile.mkstemp(suffix='.ass', prefix='captions_')
-    os.close(ass_fd)
-    try:
-        if captions:
-            _generate_ass(
-                captions,
-                caption_position=caption_position,
-                single_color=single_color,
-                resolution=resolution,
-                fonts_dir=FONTS_DIR,
-                output_path=ass_path,
-                custom_caption=custom_caption,
-            )
-        elif custom_caption:
-            _generate_custom_caption_ass(
-                custom_caption,
-                resolution=resolution,
-                fonts_dir=FONTS_DIR,
-                output_path=ass_path,
-            )
+    logging.info(f'Rendering clip {clip_start:.1f}s-{clip_end:.1f}s')
+    return _render_video(
+        video_path, output_path, captions, clip_transcription,
+        clip_start=clip_start, clip_duration=clip_end - clip_start,
+        caption_position=caption_position, single_color=single_color, resolution=resolution,
+        intro_audio=intro_audio, outro_audio=outro_audio, bg_audio=bg_audio, bg_audio_paths=bg_audio_paths,
+        bg_volume=bg_volume, bg_loop=bg_loop, custom_caption=custom_caption, smart_crop=smart_crop,
+        word_highlight=word_highlight,
+    )
 
-        ffmpeg = _get_ffmpeg_exe()
-        video_codec = _detect_video_codec(ffmpeg)
-        if video_codec == VIDEO_CODEC_CPU and USE_GPU_ENCODING:
-            logging.warning('h264_nvenc not available; falling back to libx264 CPU encoding')
-
-        duration = clip_end - clip_start
-        has_ass = captions or custom_caption
-        vf = _build_filter(width, height, ass_path, FONTS_DIR) if has_ass else \
-             f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}:(iw-{width})/2:(ih-{height})/2,setsar=1"
-
-        use_extend = (config.AUDIO_MODE == 'extend' and
-                      any(p and os.path.exists(p) for p in [
-                          intro_audio or INTRO_AUDIO_PATH,
-                          outro_audio or OUTRO_AUDIO_PATH]))
-
-        temp_bg_files = []
-        if use_extend:
-            filter_complex, audio_inputs, _, temp_bg_files = _build_extend_filter(
-                vf, duration, width, height,
-                intro_audio, outro_audio, bg_audio, bg_audio_paths, bg_volume, bg_loop,
-            )
-            cmd = [
-                ffmpeg, '-y',
-                '-ss', str(clip_start),
-                '-i', video_path,
-                *audio_inputs,
-                '-t', str(duration),
-                '-filter_complex', filter_complex,
-                '-map', '[vout]', '-map', '[aout]',
-                *_encoding_args(video_codec),
-                '-c:a', 'aac', '-b:a', '128k',
-                '-pix_fmt', 'yuv420p',
-                '-movflags', '+faststart',
-                output_path,
-            ]
-        else:
-            audio_filter, audio_inputs, temp_bg_files = _build_audio_filter(
-                duration, intro_audio, outro_audio, bg_audio, bg_audio_paths, bg_volume, bg_loop
-            )
-
-            if audio_filter:
-                filter_complex = f"{vf}[v];{audio_filter}"
-                cmd = [
-                    ffmpeg, '-y',
-                    '-ss', str(clip_start),
-                    '-i', video_path,
-                    *audio_inputs,
-                    '-t', str(duration),
-                    '-filter_complex', filter_complex,
-                    '-map', '[v]', '-map', '[aout]',
-                    *_encoding_args(video_codec),
-                    '-c:a', 'aac', '-b:a', '128k',
-                    '-pix_fmt', 'yuv420p',
-                    '-movflags', '+faststart',
-                    output_path,
-                ]
-            else:
-                cmd = [
-                    ffmpeg, '-y',
-                    '-ss', str(clip_start),
-                    '-i', video_path,
-                    '-t', str(duration),
-                    '-vf', vf,
-                    *_encoding_args(video_codec),
-                    '-c:a', 'aac',
-                    '-b:a', '128k',
-                    '-pix_fmt', 'yuv420p',
-                    '-movflags', '+faststart',
-                    output_path,
-                ]
-
-        logging.info(f'Rendering clip {clip_start:.1f}s-{clip_end:.1f}s with captions ({video_codec}): {output_path}')
-        try:
-            subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, text=True)
-        except subprocess.CalledProcessError as e:
-            logging.error(f'ffmpeg failed with exit code {e.returncode}')
-            logging.error(f'ffmpeg stderr: {e.stderr}')
-            if video_codec == VIDEO_CODEC_NVENC:
-                logging.warning('NVENC render failed; retrying with CPU encoder (libx264)...')
-                video_codec = VIDEO_CODEC_CPU
-                if use_extend:
-                    cmd = [
-                        ffmpeg, '-y',
-                        '-ss', str(clip_start),
-                        '-i', video_path,
-                        *audio_inputs,
-                        '-t', str(duration),
-                        '-filter_complex', filter_complex,
-                        '-map', '[vout]', '-map', '[aout]',
-                        *_encoding_args(video_codec),
-                        '-c:a', 'aac', '-b:a', '128k',
-                        '-pix_fmt', 'yuv420p',
-                        '-movflags', '+faststart',
-                        output_path,
-                    ]
-                elif audio_filter:
-                    cmd = [
-                        ffmpeg, '-y',
-                        '-ss', str(clip_start),
-                        '-i', video_path,
-                        *audio_inputs,
-                        '-t', str(duration),
-                        '-filter_complex', filter_complex,
-                        '-map', '[v]', '-map', '[aout]',
-                        *_encoding_args(video_codec),
-                        '-c:a', 'aac', '-b:a', '128k',
-                        '-pix_fmt', 'yuv420p',
-                        '-movflags', '+faststart',
-                        output_path,
-                    ]
-                else:
-                    cmd = [
-                        ffmpeg, '-y',
-                        '-ss', str(clip_start),
-                        '-i', video_path,
-                        '-t', str(duration),
-                        '-vf', vf,
-                        *_encoding_args(video_codec),
-                        '-c:a', 'aac',
-                        '-b:a', '128k',
-                        '-pix_fmt', 'yuv420p',
-                        '-movflags', '+faststart',
-                        output_path,
-                    ]
-                subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, text=True)
-                logging.info(f'✅ Rendered with CPU fallback: {output_path}')
-                return output_path
-            raise
-        logging.info(f'✅ Rendered: {output_path}')
-        return output_path
-
-    finally:
-        try:
-            os.remove(ass_path)
-        except FileNotFoundError:
-            pass
-        for tmp in temp_bg_files:
-            try:
-                os.remove(tmp)
-            except (FileNotFoundError, UnboundLocalError):
-                pass
 
 
 def mix_bg_audio_over_video(
@@ -1160,26 +1031,10 @@ def mix_bg_audio_over_video(
 
     temp_files = []
     try:
-        # If multiple files, concatenate them into a single temp file
-        if len(valid_paths) > 1:
-            concat_audio = tempfile.mktemp(suffix='.txt', prefix='bg_concat_list_')
-            temp_files.append(concat_audio)
-            with open(concat_audio, 'w', encoding='utf-8') as f:
-                for p in valid_paths:
-                    print(f"file '{os.path.abspath(p).replace(os.sep, '/')}'", file=f)
-            bg_input = concat_audio
-            bg_input_args = ['-f', 'concat', '-safe', '0', '-i', bg_input]
-        else:
-            bg_input = valid_paths[0]
-            bg_input_args = ['-i', bg_input]
-
-        # Build filter: volume adjust + loop if needed + amix with video audio
-        if bg_loop:
-            bg_filter = f"[1:a]volume={bg_volume},aloop=loop=-1:size=2e9,atrim=0:{video_duration}[bg]"
-        else:
-            bg_filter = f"[1:a]volume={bg_volume},atrim=0:{video_duration}[bg]"
-
-        filter_complex = f"[0:a]volume=1.0[clipaudio];{bg_filter};[clipaudio][bg]amix=inputs=2:duration=first:dropout_transition=0[aout]"
+        # Use demuxer-level -stream_loop -1 instead of aloop (avoids buffering huge audio in RAM)
+        bg_input_args = _bg_input_args(valid_paths, bg_loop, temp_files)
+        bg_filter = f"[1:a]aformat=fltp:44100,asetpts=PTS-STARTPTS,volume={bg_volume},atrim=0:{video_duration:.3f},asetpts=N/SR/TB[bg]"
+        filter_complex = f"[0:a]aformat=fltp:44100,asetpts=PTS-STARTPTS,volume=1.0[clipaudio];{bg_filter};[clipaudio][bg]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,asetpts=N/SR/TB[aout]"
 
         cmd = [
             ffmpeg, '-y',
@@ -1195,7 +1050,7 @@ def mix_bg_audio_over_video(
         ]
 
         logging.info(f'Mixing bg audio over concatenated video: {output_path}')
-        subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, text=True)
+        subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, text=True, stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         logging.info(f'✅ Bg audio mixed: {output_path}')
         return output_path
 

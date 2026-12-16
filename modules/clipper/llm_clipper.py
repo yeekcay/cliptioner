@@ -3,13 +3,14 @@ LLM-powered clip extraction module
 Uses Ollama to analyze video transcripts and extract interesting clips
 """
 
+import bisect
 import os
 import subprocess
 import logging
 import json
 import re
+import functools
 from typing import List, Dict, Tuple
-from moviepy import VideoFileClip, concatenate_videoclips
 
 try:
     import ollama
@@ -56,7 +57,8 @@ def _get_video_duration(video_path, transcription=None):
         import subprocess
         result = subprocess.run(
             [ffprobe, '-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', video_path],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+            stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)
         )
         return float(result.stdout.strip())
     except Exception as e:
@@ -64,21 +66,23 @@ def _get_video_duration(video_path, transcription=None):
         return None
 
 
+@functools.lru_cache(maxsize=None)
+def _has_nvenc(ffmpeg):
+    try:
+        result = subprocess.run([ffmpeg, '-encoders'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False, stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        return 'h264_nvenc' in result.stdout
+    except Exception:
+        return False
+
+
 def _extract_clip_ffmpeg(video_path, start, end, output_path, target_width=None, target_height=None):
     """Extract a clip using ffmpeg without loading the whole video into memory."""
     ffmpeg = _get_ffmpeg_exe()
-    # Use -ss after -i for accurate seeking (frame-accurate, not keyframe-only)
+    # Input seeking (-ss before -i) jumps straight to the clip; it is frame-accurate when re-encoding
     duration = end - start
-    cmd = [ffmpeg, '-y', '-i', video_path, '-ss', str(start), '-t', str(duration)]
+    cmd = [ffmpeg, '-y', '-ss', str(start), '-t', str(duration), '-i', video_path]
     
-    # Detect best available encoder
-    encoder = 'libx264'
-    try:
-        result = subprocess.run([ffmpeg, '-encoders'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
-        if 'h264_nvenc' in result.stdout:
-            encoder = 'h264_nvenc'
-    except Exception:
-        pass
+    encoder = 'h264_nvenc' if _has_nvenc(ffmpeg) else 'libx264'
     
     if target_width and target_height:
         cmd.extend(['-vf', f'scale={target_width}:{target_height}'])
@@ -89,7 +93,7 @@ def _extract_clip_ffmpeg(video_path, start, end, output_path, target_width=None,
         cmd.extend(['-c:v', 'libx264', '-preset', 'fast'])
     
     cmd.extend(['-c:a', 'aac', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', output_path])
-    subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+    subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     return output_path
 
 
@@ -161,21 +165,37 @@ class LLMClipExtractor:
         if transcription and 'timestamp' in transcription[0]:
             # Word-level format (from captioner)
             formatted = []
-            current_time = 0
+            current_time = None
             current_text = []
+            prev_end = None
             
             for word_info in transcription:
                 start, end = word_info['timestamp']
                 text = word_info['text']
                 
-                # Group words into ~5 second segments for readability
-                if start - current_time > 5 or len(current_text) > 20:
-                    if current_text:
-                        formatted.append(f"[{self._format_time(current_time)}] {' '.join(current_text)}")
+                if current_time is None:
+                    current_time = start
+                    current_text = [text]
+                    prev_end = end
+                    continue
+                
+                gap = start - prev_end
+                prev_ended_sentence = current_text[-1].rstrip().endswith(('.', '?', '!'))
+                
+                # Break at natural pauses or sentence endings instead of mid-sentence
+                should_break = (
+                    gap >= 0.5
+                    or (prev_ended_sentence and (start - current_time >= 2.5 or len(current_text) >= 6))
+                    or (start - current_time > 8 or len(current_text) > 22)
+                )
+                
+                if should_break:
+                    formatted.append(f"[{self._format_time(current_time)}] {' '.join(current_text)}")
                     current_time = start
                     current_text = [text]
                 else:
                     current_text.append(text)
+                prev_end = end
             
             # Add remaining text
             if current_text:
@@ -202,7 +222,7 @@ class LLMClipExtractor:
         secs = int(seconds % 60)
         return f"{mins:02d}:{secs:02d}"
     
-    def analyze_transcript(self, transcript: str, custom_prompt: str = None, avoid_clips: List[Dict] = None) -> List[Dict]:
+    def analyze_transcript(self, transcript: str, custom_prompt: str = None, avoid_clips: List[Dict] = None, max_clips: int = None) -> List[Dict]:
         """
         Use LLM to analyze transcript and identify interesting clips.
         
@@ -210,10 +230,12 @@ class LLMClipExtractor:
             transcript: Formatted transcript string
             custom_prompt: Optional custom instructions for the LLM
             avoid_clips: Optional list of previously found clips to avoid (with start, end, title)
+            max_clips: Optional override for max clips to request/return (thread-safe)
             
         Returns:
             List of clip dictionaries with start, end, and description
         """
+        target_clips = max_clips if max_clips is not None else self.max_clips
         # Improved prompt for complete conversations
         system_prompt = """You are a video clip extractor. Your job is to find COMPLETE conversations with natural beginnings and endings.
 
@@ -258,7 +280,7 @@ BAD EXAMPLE (Don't do this!):
   "rating": 5
 }"""
 
-        user_prompt = f"""Extract {self.max_clips} COMPLETE conversations from this transcript.
+        user_prompt = f"""Extract {target_clips} COMPLETE conversations from this transcript.
 
 {f"Focus on: {custom_prompt}" if custom_prompt else "Focus on: complete stories, funny moments, or engaging conversations"}
 """
@@ -304,7 +326,7 @@ NO explanations, NO markdown, JUST the JSON array."""
                     api_key=self.openrouter_key,
                     base_url="https://openrouter.ai/api/v1",
                     default_headers={
-                        "HTTP-Referer": "https://github.com/yourusername/cliptioner",
+                        "HTTP-Referer": "https://github.com/yeekcay/cliptioner",
                         "X-Title": "Cliptioner"
                     }
                 )
@@ -328,12 +350,19 @@ NO explanations, NO markdown, JUST the JSON array."""
             else:
                 # Use Ollama
                 logging.info(f"Analyzing transcript with {self.model}...")
+                # Ollama's default context window is small and silently truncates long transcripts
+                try:
+                    import config as _cfg
+                    num_ctx = getattr(_cfg, 'LLM_NUM_CTX', 16384)
+                except ImportError:
+                    num_ctx = 16384
                 response = ollama.chat(
                     model=self.model,
                     messages=[
                         {'role': 'system', 'content': system_prompt},
                         {'role': 'user', 'content': user_prompt}
-                    ]
+                    ],
+                    options={'num_ctx': num_ctx},
                 )
                 content = response['message']['content']
             
@@ -341,7 +370,7 @@ NO explanations, NO markdown, JUST the JSON array."""
             logging.info(f"LLM Response: {content[:500]}...")  # Show first 500 chars
             
             # Extract JSON from response
-            clips = self._parse_llm_response(content)
+            clips = self._parse_llm_response(content, max_clips=target_clips)
             
             logging.info(f"✅ LLM identified {len(clips)} potential clips")
             return clips
@@ -350,7 +379,7 @@ NO explanations, NO markdown, JUST the JSON array."""
             logging.error(f"LLM analysis failed: {e}")
             return []
     
-    def _parse_llm_response(self, response: str) -> List[Dict]:
+    def _parse_llm_response(self, response: str, max_clips: int = None) -> List[Dict]:
         """Parse LLM response and extract clip information"""
         try:
             # Remove DeepSeek R1 thinking blocks if present
@@ -411,7 +440,8 @@ NO explanations, NO markdown, JUST the JSON array."""
                     logging.warning(f"Failed to parse clip: {e}")
                     continue
             
-            return clips[:self.max_clips]
+            limit = max_clips if max_clips is not None else self.max_clips
+            return clips[:limit]
             
         except json.JSONDecodeError as e:
             logging.error(f"Failed to parse LLM response as JSON: {e}")
@@ -419,138 +449,256 @@ NO explanations, NO markdown, JUST the JSON array."""
             return []
     
     def _parse_time(self, time_value) -> float:
-        """Convert MM:SS string or integer (seconds/milliseconds) to seconds"""
-        # Handle integer timestamps (seconds or milliseconds)
+        """Convert MM:SS(.ms), HH:MM:SS(.ms), or numeric seconds/milliseconds to seconds."""
+        # Handle numeric timestamps (seconds or milliseconds)
         if isinstance(time_value, (int, float)):
             # If value is very large, assume it's milliseconds
             if time_value > 10000:
                 return time_value / 1000.0
-            else:
-                return float(time_value)
-        
-        # Handle string timestamps (MM:SS or HH:MM:SS)
+            return float(time_value)
+
+        # Handle string timestamps (MM:SS, HH:MM:SS, with optional fractional seconds, or plain number)
         if isinstance(time_value, str):
-            parts = time_value.split(':')
-            if len(parts) == 2:  # MM:SS
-                return int(parts[0]) * 60 + int(parts[1])
-            elif len(parts) == 3:  # HH:MM:SS
-                return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
+            raw = time_value.strip()
+            parts = raw.split(':')
+            if len(parts) == 1:
+                val = float(parts[0])
+                return val / 1000.0 if val > 10000 else val
+            elif len(parts) == 2:  # MM:SS(.ms)
+                return int(parts[0]) * 60 + float(parts[1])
+            elif len(parts) == 3:  # HH:MM:SS(.ms)
+                return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
             else:
                 raise ValueError(f"Invalid time format: {time_value}")
-        
+
         raise ValueError(f"Unsupported time type: {type(time_value)}")
     
+    @staticmethod
+    def _nearest_boundary(candidates: List[float], target: float, max_dist: float,
+                          min_val: float = None, max_val: float = None):
+        """Return the closest candidate within max_dist and [min_val, max_val], or None."""
+        if not candidates:
+            return None
+        lo = bisect.bisect_left(candidates, min_val) if min_val is not None else 0
+        hi = bisect.bisect_right(candidates, max_val) if max_val is not None else len(candidates)
+        if lo >= hi:
+            return None
+        idx = bisect.bisect_left(candidates, target, lo, hi)
+        best = None
+        best_dist = max_dist
+        for pos in (idx - 1, idx):
+            if lo <= pos < hi:
+                dist = abs(candidates[pos] - target)
+                if dist < best_dist:
+                    best_dist = dist
+                    best = candidates[pos]
+        return best
+
+    @staticmethod
+    def _collect_word_boundaries(transcription: List[Dict]) -> Dict[str, List[float]]:
+        """Derive natural phrase-start and sentence/pause-end boundaries from word timestamps.
+
+        WhisperX word-level entries don't mark sentence segments explicitly, so we
+        identify phrase openers (first word of a new phrase that continues immediately
+        into the next word) and keep them out of end-snap candidates.
+        """
+        phrase_starts = []
+        all_starts = []
+        strong_ends = []
+        clause_ends = []
+        fallback_ends = []
+        phrase_openers = []
+
+        n = len(transcription)
+        for i, word in enumerate(transcription):
+            w_start, w_end = word['timestamp']
+            text = word.get('text', '').strip()
+            speaker = word.get('speaker')
+            all_starts.append(w_start)
+
+            # Check whether this word opens a new phrase/sentence
+            if i == 0:
+                starts_new_phrase = True
+            else:
+                prev = transcription[i - 1]
+                prev_end = prev['timestamp'][1]
+                prev_text = prev.get('text', '').strip()
+                prev_speaker = prev.get('speaker')
+                gap_before = w_start - prev_end
+                speaker_changed_before = bool(prev_speaker and speaker and prev_speaker != speaker)
+                starts_new_phrase = (
+                    gap_before >= 0.3
+                    or prev_text.endswith(('.', '?', '!'))
+                    or (speaker_changed_before and gap_before >= 0.15)
+                )
+
+            if starts_new_phrase:
+                phrase_starts.append(w_start)
+
+            # Check how this word transitions to the next word
+            is_last = (i + 1 == n)
+            ends_sentence = text.endswith(('.', '?', '!'))
+            ends_clause = text.endswith((',', ';', ':'))
+            if is_last:
+                next_start = None
+                gap_after = 0.0
+                speaker_changed_after = False
+                safe_end = w_end
+            else:
+                nxt = transcription[i + 1]
+                next_start = nxt['timestamp'][0]
+                next_speaker = nxt.get('speaker')
+                gap_after = next_start - w_end
+                speaker_changed_after = bool(next_speaker and speaker and next_speaker != speaker)
+                # Add a small 100ms audio tail so the last syllable isn't clipped abruptly,
+                # while staying strictly before the next word starts.
+                safe_end = min(w_end + 0.1, (w_end + next_start) * 0.5) if next_start > w_end else w_end
+
+            # A phrase opener starts a new phrase after a boundary and flows directly
+            # into the following word — snapping clip end here leaves a single hanging word.
+            continues_phrase = (
+                not is_last
+                and not ends_sentence
+                and not ends_clause
+                and gap_after < 0.3
+                and not speaker_changed_after
+            )
+            if i > 0 and starts_new_phrase and continues_phrase:
+                phrase_openers.append(w_start)
+                continue
+
+            if is_last or ends_sentence or gap_after >= 0.3 or (speaker_changed_after and gap_after >= 0.1):
+                strong_ends.append(safe_end)
+            elif ends_clause:
+                clause_ends.append(safe_end)
+            else:
+                fallback_ends.append(safe_end)
+
+        return {
+            'phrase_starts': sorted(phrase_starts),
+            'all_starts': sorted(all_starts),
+            'strong_ends': sorted(strong_ends),
+            'clause_ends': sorted(clause_ends),
+            'fallback_ends': sorted(fallback_ends),
+            'phrase_openers': sorted(phrase_openers),
+        }
+
     def _snap_to_segment_boundary(self, clips: List[Dict], transcription: List[Dict],
                                    max_duration: float, min_duration: float,
                                    skip_first_seconds: float = 0) -> List[Dict]:
-        """Snap clip start/end times to nearest transcription segment boundaries.
+        """Snap clip start/end times to nearest natural transcription boundaries.
         
-        For each clip, adjusts start to the nearest segment start and end to the
-        nearest segment end, ensuring clips begin and end at natural breaks.
+        For each clip, adjusts start to the nearest phrase/segment start and end to
+        the nearest sentence/pause end, ensuring clips begin and end at natural breaks.
         Respects max_duration and min_duration constraints.
         """
         if not transcription or not clips:
             return clips
         
-        # Collect all segment start and end times from transcription
-        seg_starts = []
-        seg_ends = []
-        for seg in transcription:
-            if 'timestamp' in seg:
-                s, e = seg['timestamp']
-                seg_starts.append(s)
-                seg_ends.append(e)
-            elif 'start' in seg:
-                s = seg.get('start', 0)
-                e = seg.get('end', s)
-                seg_starts.append(s)
-                seg_ends.append(e)
-        
-        seg_starts.sort()
-        seg_ends.sort()
-        
-        if not seg_starts or not seg_ends:
+        is_word_level = 'timestamp' in transcription[0]
+        if is_word_level:
+            bounds = self._collect_word_boundaries(transcription)
+            seg_starts = bounds['phrase_starts'] or bounds['all_starts']
+            all_starts = bounds['all_starts']
+            strong_ends = bounds['strong_ends']
+            clause_ends = bounds['clause_ends']
+            fallback_ends = bounds['fallback_ends']
+            phrase_openers = bounds['phrase_openers']
+            all_ends = sorted(strong_ends + clause_ends + fallback_ends)
+        else:
+            seg_starts = sorted(seg.get('start', 0) for seg in transcription)
+            all_starts = seg_starts
+            strong_ends = sorted(seg.get('end', seg.get('start', 0)) for seg in transcription)
+            clause_ends = []
+            fallback_ends = []
+            phrase_openers = []
+            all_ends = strong_ends
+
+        if not seg_starts or not all_ends:
             return clips
-        
-        import bisect
-        
+
         snapped_clips = []
         for clip in clips:
             orig_start = clip['start']
             orig_end = clip['end']
-            
-            # Snap start to nearest segment start (within 5s tolerance)
-            idx = bisect.bisect_left(seg_starts, orig_start)
-            candidates = []
-            if idx < len(seg_starts):
-                candidates.append(seg_starts[idx])
-            if idx > 0:
-                candidates.append(seg_starts[idx - 1])
-            
-            new_start = orig_start
-            best_dist = 5.0  # max snap distance for start
-            for c in candidates:
-                dist = abs(c - orig_start)
-                if dist < best_dist:
-                    # Don't snap before skip_first_seconds
-                    if c < skip_first_seconds:
-                        continue
-                    best_dist = dist
-                    new_start = c
-            
-            # Snap end to nearest segment end (within 5s tolerance)
-            idx = bisect.bisect_left(seg_ends, orig_end)
-            candidates = []
-            if idx < len(seg_ends):
-                candidates.append(seg_ends[idx])
-            if idx > 0:
-                candidates.append(seg_ends[idx - 1])
-            
-            new_end = orig_end
-            best_dist = 5.0  # max snap distance for end
-            for c in candidates:
-                dist = abs(c - orig_end)
-                if dist < best_dist:
-                    # Don't exceed max_duration from new_start
-                    if c - new_start > max_duration:
-                        continue
-                    # Don't go below min_duration
-                    if c - new_start < min_duration:
-                        continue
-                    best_dist = dist
-                    new_end = c
-            
-            # If we couldn't snap end without exceeding max_duration, try snapping backward
+
+            # Snap start to nearest phrase/segment start (within 5s tolerance)
+            new_start = self._nearest_boundary(seg_starts, orig_start, 5.0, min_val=skip_first_seconds)
+            if new_start is None and is_word_level:
+                new_start = self._nearest_boundary(all_starts, orig_start, 5.0, min_val=skip_first_seconds)
+            if new_start is None:
+                new_start = orig_start
+
+            min_end = new_start + min_duration
+            max_end = new_start + max_duration
+            new_end = None
+
+            if is_word_level:
+                # If already snapped to a sentence/clause boundary, keep it; otherwise check
+                # if orig_end is the floored [MM:SS] start of a new multi-word phrase (the LLM
+                # read the next line's start timestamp as the clip end).
+                already_snapped = (
+                    self._nearest_boundary(strong_ends, orig_end, 0.15, min_val=min_end, max_val=max_end)
+                    or self._nearest_boundary(clause_ends, orig_end, 0.001, min_val=min_end, max_val=max_end)
+                )
+                if already_snapped is not None:
+                    new_end = already_snapped
+                else:
+                    op_idx = bisect.bisect_left(phrase_openers, orig_end)
+                    if op_idx < len(phrase_openers) and phrase_openers[op_idx] < orig_end + 1.0:
+                        limit = min(phrase_openers[op_idx] - 1e-9, max_end)
+                        for pool in (strong_ends, clause_ends, fallback_ends):
+                            prev_idx = bisect.bisect_right(pool, limit) - 1
+                            if prev_idx >= 0 and pool[prev_idx] >= min_end:
+                                new_end = pool[prev_idx]
+                                break
+
+                if new_end is None:
+                    # Prefer sentence/pause boundaries within 2.5s, then clause breaks, then wider 5s search
+                    for pool, tol in (
+                        (strong_ends, 2.5),
+                        (clause_ends, 2.5),
+                        (strong_ends, 5.0),
+                        (clause_ends, 5.0),
+                        (fallback_ends, 5.0),
+                    ):
+                        cand = self._nearest_boundary(pool, orig_end, tol, min_val=min_end, max_val=max_end)
+                        if cand is not None:
+                            new_end = cand
+                            break
+            else:
+                new_end = self._nearest_boundary(strong_ends, orig_end, 5.0, min_val=min_end, max_val=max_end)
+
+            if new_end is None:
+                new_end = orig_end
+
+            # If we couldn't snap end without exceeding max_duration, snap backward to a natural end
             if new_end == orig_end and new_end - new_start > max_duration:
-                # Find the latest segment end that fits within max_duration
-                max_allowed_end = new_start + max_duration
-                idx = bisect.bisect_right(seg_ends, max_allowed_end)
-                if idx > 0:
-                    candidate = seg_ends[idx - 1]
-                    if candidate - new_start >= min_duration:
-                        new_end = candidate
-            
+                for pool in (strong_ends, clause_ends, fallback_ends) if is_word_level else (strong_ends,):
+                    idx = bisect.bisect_right(pool, max_end)
+                    if idx > 0 and pool[idx - 1] >= min_end:
+                        new_end = pool[idx - 1]
+                        break
+
             # Ensure we still respect max_duration as a hard cap
             if new_end - new_start > max_duration:
                 new_end = new_start + max_duration
-            
+
             # Ensure we respect min_duration
             if new_end - new_start < min_duration:
-                # Revert to original if snapping made it too short
                 new_start = orig_start
                 new_end = orig_end
-                # Still apply hard max cap
                 if new_end - new_start > max_duration:
                     new_end = new_start + max_duration
-            
+
             if new_start != orig_start or new_end != orig_end:
                 logging.debug(f"Snapped clip '{clip.get('title', '')}': "
                               f"{orig_start:.1f}-{orig_end:.1f} -> {new_start:.1f}-{new_end:.1f}")
-            
+
             clip['start'] = new_start
             clip['end'] = new_end
             snapped_clips.append(clip)
-        
+
         return snapped_clips
     
     def _get_clip_history_path(self, video_path: str, separate_files: bool = True) -> str:
@@ -640,9 +788,6 @@ NO explanations, NO markdown, JUST the JSON array."""
             else:
                 logging.info("No previous clip history found for this video")
         
-        # Format full transcript
-        formatted_transcript = self.format_transcript_for_llm(transcription)
-        
         # Calculate video duration from transcription (or fallback to ffprobe)
         video_duration = _get_video_duration(video_path, transcription)
         if video_duration is None:
@@ -692,32 +837,38 @@ NO explanations, NO markdown, JUST the JSON array."""
         
         logging.info(f"Requesting ~{clips_per_chunk} clips per chunk (total target: {self.max_clips})")
         
-        for chunk in chunks:
+        def _analyze_one(chunk):
             logging.info(f"Analyzing chunk {chunk['index']+1}/{len(chunks)} ({chunk['start']/60:.1f}-{chunk['end']/60:.1f} min)...")
-            
-            # Filter previous clips to those overlapping this chunk
-            chunk_prev_clips = []
-            if previous_clips:
-                for pc in previous_clips:
-                    if pc['start'] < chunk['end'] and pc['end'] > chunk['start']:
-                        chunk_prev_clips.append(pc)
-            
-            # Temporarily adjust max_clips for this chunk
-            original_max = self.max_clips
-            self.max_clips = clips_per_chunk
-            
-            chunk_clips = self.analyze_transcript(chunk['transcript'], custom_prompt, chunk_prev_clips)
-            
-            # Restore original max_clips
-            self.max_clips = original_max
-            
+            chunk_prev_clips = [
+                pc for pc in previous_clips
+                if pc['start'] < chunk['end'] and pc['end'] > chunk['start']
+            ] if previous_clips else []
+            chunk_clips = self.analyze_transcript(
+                chunk['transcript'], custom_prompt, chunk_prev_clips, max_clips=clips_per_chunk
+            )
             if chunk_clips:
                 # LLM sees absolute timestamps in the transcript (segments are filtered
                 # by absolute time), so clip times are already absolute — no offset needed.
                 logging.info(f"Found {len(chunk_clips)} clips in chunk {chunk['index']+1}")
-                all_clips.extend(chunk_clips)
             else:
                 logging.info(f"No clips found in chunk {chunk['index']+1}")
+            return chunk_clips
+
+        if self.use_openrouter and len(chunks) > 1:
+            # Cloud API calls benefit from parallel chunk analysis
+            from concurrent.futures import ThreadPoolExecutor
+            workers = min(4, len(chunks))
+            logging.info(f"Running OpenRouter chunk analysis with {workers} parallel worker(s)...")
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for chunk_clips in pool.map(_analyze_one, chunks):
+                    if chunk_clips:
+                        all_clips.extend(chunk_clips)
+        else:
+            # Local Ollama stays sequential to avoid GPU VRAM contention
+            for chunk in chunks:
+                chunk_clips = _analyze_one(chunk)
+                if chunk_clips:
+                    all_clips.extend(chunk_clips)
         
         if not all_clips:
             logging.error("No clips identified by LLM across all chunks")
@@ -815,22 +966,25 @@ NO explanations, NO markdown, JUST the JSON array."""
             filtered_clips.sort(key=lambda x: (-get_rating(x), x['start']))
         else:
             filtered_clips.sort(key=lambda x: x['start'])
-        clips_info = filtered_clips[:self.max_clips]
         
         # Programmatically eliminate clips that overlap with previously found clips
+        # (before limiting to max_clips, so remaining candidates can fill the gap)
         if eliminate_previous_clips and previous_clips:
-            before = len(clips_info)
-            clips_info = [
-                clip for clip in clips_info
+            before = len(filtered_clips)
+            filtered_clips = [
+                clip for clip in filtered_clips
                 if not any(
                     clip['start'] < pc['end'] and clip['end'] > pc['start']
                     for pc in previous_clips
                 )
             ]
-            eliminated = before - len(clips_info)
+            eliminated = before - len(filtered_clips)
             if eliminated > 0:
                 logging.info(f"Eliminated {eliminated} clips overlapping with previous history")
-                logging.info(f"Returning {len(clips_info)} clips (requested {self.max_clips})")
+        
+        clips_info = filtered_clips[:self.max_clips]
+        if eliminate_previous_clips and len(clips_info) < self.max_clips:
+            logging.info(f"Returning {len(clips_info)} clips (requested {self.max_clips})")
         
         # Always save clip history so it's available when avoid_previous_clips is enabled
         self._save_clip_history(video_path, clips_info, separate_files)
@@ -964,7 +1118,9 @@ NO explanations, NO markdown, JUST the JSON array."""
                      '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', concat_path],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
-                    check=True
+                    check=True,
+                    stdin=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)
                 )
                 os.remove(list_file)
                 output_paths.append(concat_path)
