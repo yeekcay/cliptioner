@@ -20,6 +20,7 @@
 <p align="center">
   <a href="#install">Install</a> ·
   <a href="#features">Features</a> ·
+  <a href="#performance">Performance</a> ·
   <a href="#ai-options">AI Options</a> ·
   <a href="#cli">CLI</a> ·
   <a href="docs/ARCHITECTURE.md">Architecture</a>
@@ -71,6 +72,20 @@
     </td>
   </tr>
 </table>
+
+---
+
+## Performance
+
+Real-world timings measured on an **NVIDIA RTX 4070** (local WhisperX `large-v3`, pyannote speaker diarization, local Ollama `llama3.1:8b`, NVENC parallel single-pass rendering):
+
+| Workflow | Input | Output | Total Time | Breakdown |
+|---|---|---|---|---|
+| **AI clip extraction (first run)** | 2 h 15 m VOD | 10 vertical 1080×1920 clips (speaker colors + word highlight + music) | **5.5 min** | Transcribe & diarize: 4.1 min · AI pick: 30 s · Render: 55 s |
+| **AI clip extraction (re-run, cached)** | 2 h 15 m VOD | 10 *new* non-overlapping clips (~14 min total footage) | **1.2 min (73 s)** | Cache load: 0.0 s · AI pick: 24 s · Render: 50 s (~17× realtime) |
+| **Caption + Smart Crop** | 91 s podcast clip | 1080×1920 active-speaker reframed video | **13 s** | Face/cut tracking: 7 s · NVENC render: 5 s |
+
+> Re-running the same VOD to pull fresh batches of clips skips transcription entirely — and Ollama starts silently on demand, unloads VRAM before NVENC starts, and shuts down automatically when done.
 
 ---
 
