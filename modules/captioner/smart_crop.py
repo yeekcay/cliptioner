@@ -21,9 +21,10 @@ ANALYSIS_WIDTH = 640
 MAX_SAMPLES = 4000  # caps analysis cost on long videos by lowering the sample rate
 CLUSTER_DISTANCE = 0.12  # max horizontal distance (fraction of width) to count as the same person
 MIN_CLUSTER_SHARE = 0.30  # within a camera shot, faces seen in fewer samples than this are treated as false positives
-SCENE_THRESHOLD = 10  # legacy ffmpeg scdet threshold
-SCENE_DIFF_THRESHOLD = 24.0  # in-memory frame luminance MAD threshold for single-pass cut detection
-MIN_SCENE_LENGTH = 0.3  # ignore cuts closer together than this (flashes, fades)
+SCENE_THRESHOLD = 12  # ffmpeg scdet threshold for real camera cut detection
+MIN_SCENE_LENGTH = 0.5  # ignore cuts closer together than this (flashes, whip pans)
+MIN_CROP_DELTA = 0.08  # deadzone (fraction of frame width): don't jump if face is already well-framed
+MIN_SHOT_FALLBACK_HOLD = 1.0  # hold previous crop across brief (<1s) no-face shots instead of snapping to center
 ACTIVITY_WINDOW = 1.0  # seconds either side used to smooth mouth activity (no-diarization mode)
 MIN_FACE_NEIGHBORS = 8  # higher minNeighbors rejects weak/ghost Haar detections (false positives)
 MIN_FACE_ACTIVITY = 2.5  # a "person" must show this much mouth-region motion at least once, else center crop
@@ -280,25 +281,22 @@ def plan_shots(
     if duration and duration * fps > MAX_SAMPLES:
         fps = MAX_SAMPLES / duration
 
-    frontal, profile = _load_cascades(cv2)
-    detections: List[List[Tuple[float, int, np.ndarray]]] = []
-    cuts: List[float] = []
-    prev_thumb = None
-    for idx_f, gray in enumerate(_iter_frames(ffmpeg, video_path, start, duration, fps, (width, height))):
-        # Single-pass camera cut detection on downsampled luminance (eliminates 2nd ffmpeg decode)
-        thumb = gray[::4, ::4].astype(np.int16)
-        if prev_thumb is not None:
-            mad = float(np.mean(np.abs(thumb - prev_thumb)))
-            t = idx_f / fps
-            if mad >= SCENE_DIFF_THRESHOLD and (not cuts or t - cuts[-1] >= MIN_SCENE_LENGTH):
-                cuts.append(t)
-        prev_thumb = thumb
+    # Run frame-accurate ffmpeg scdet in parallel with frame decoding + face detection
+    # so we get exact camera cuts (immune to handheld/close-up motion) at ~0 extra wall time.
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=1) as cut_pool:
+        cuts_future = cut_pool.submit(_detect_scene_cuts, ffmpeg, video_path, start, duration)
 
-        faces = []
-        for face in _detect_faces(cv2, gray, frontal, profile):
-            x, _, w, _ = face
-            faces.append(((x + w / 2) / width, w, _mouth_roi(cv2, gray, face)))
-        detections.append(faces)
+        frontal, profile = _load_cascades(cv2)
+        detections: List[List[Tuple[float, int, np.ndarray]]] = []
+        for gray in _iter_frames(ffmpeg, video_path, start, duration, fps, (width, height)):
+            faces = []
+            for face in _detect_faces(cv2, gray, frontal, profile):
+                x, _, w, _ = face
+                faces.append(((x + w / 2) / width, w, _mouth_roi(cv2, gray, face)))
+            detections.append(faces)
+
+        cuts = cuts_future.result()
 
     n = len(detections)
     if n == 0 or not any(detections):
@@ -331,12 +329,23 @@ def plan_shots(
     def center_of(label) -> float:
         return centers.get(label, 0.5)
 
-    # Collapse consecutive shots that end up at (almost) the same position
+    # Collapse consecutive shots with small shifts (deadzone) and hold previous
+    # framing across brief no-face blips so close-ups stay rock-steady.
     shots: List[Shot] = []
-    for t, label in labeled:
+    for idx_l, (t, label) in enumerate(labeled):
+        next_t = labeled[idx_l + 1][0] if idx_l + 1 < len(labeled) else total
+        seg_dur = next_t - t
+        has_face = label in centers
+        if not has_face and shots and seg_dur < MIN_SHOT_FALLBACK_HOLD:
+            continue  # brief face-loss blip (e.g. head turn) — keep current framing
         cx = center_of(label)
-        if not shots or abs(shots[-1][1] - cx) > 0.02:
-            shots.append((0.0 if not shots else t, cx))
+        if not shots:
+            shots.append((0.0, cx))
+        elif abs(shots[-1][1] - cx) >= MIN_CROP_DELTA:
+            shots.append((t, cx))
+
+    # Avoid ultra-brief jarring cuts between positions
+    shots = _merge_short_shots(shots, MIN_SCENE_LENGTH, total)
 
     min_shot = float(config.SMART_CROP_MIN_SHOT)
     while len(shots) > config.SMART_CROP_MAX_SHOTS:
