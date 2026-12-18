@@ -37,4 +37,4 @@ if not exist "%ISCC%" (
 if errorlevel 1 (echo Installer build failed. & exit /b 1)
 
 echo.
-echo Done: installer_output\Cliptioner_Setup_1.1.0.exe
+echo Done: installer_output\Cliptioner_Setup_1.1.1.exe

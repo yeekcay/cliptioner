@@ -5,7 +5,7 @@
 ; Build with: installer\build_installer.bat
 
 #define MyAppName "Cliptioner"
-#define MyAppVersion "1.1.0"
+#define MyAppVersion "1.1.1"
 #define MyAppPublisher "Cliptioner"
 #define MyAppURL "https://github.com/yeekcay/cliptioner"
 #define MyAppExeName "Cliptioner.exe"
